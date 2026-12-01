@@ -1,0 +1,6 @@
+{
+  "name": "PlanTrace Studio",
+  "description": "Precision architectural floor plan tracer for outer walls, inner partitions, scale calibration, and automatic or manual dimension labeling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
