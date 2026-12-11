@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   ArrowRight,
   ArrowUp,
+  Compass,
   Crosshair,
   Lock,
   RotateCcw,
@@ -17,15 +18,19 @@ import {
 } from 'lucide-react';
 import type {
   ActiveWallPoint,
+  AreaMeasurement,
   CalibrationState,
+  DetectedRoom,
   DoorVariant,
   LabelMode,
   LayerSettings,
   ManualDimension,
+  OpeningDefaults,
   OpeningKind,
   PlanLabel,
   Point,
   RoomScheduleRow,
+  ScheduleSummaryMetrics,
   ToolMode,
   UnitType,
   WallKind,
@@ -34,12 +39,19 @@ import type {
   WallSegment,
 } from '../types/floorplan';
 import {
+  COMPASS_DIRECTIONS,
+  computeAreaMeasurementMetrics,
   computeDimensionMetrics,
+  computeOpeningAreaSqM,
+  computePlanCenter,
   distance,
   formatArea,
   formatDimension,
+  getWallCompassDirection,
   metersToUnit,
+  normalizeNorthAngle,
   pixelsToMeters,
+  resolveRoomNameFromDrawing,
   unitToMeters,
 } from '../utils/geometry';
 
@@ -48,8 +60,6 @@ interface InspectorPanelProps {
   onChangeUnit: (unit: UnitType) => void;
   onToggleCalibrationLock: () => void;
   onStartCalibrate: () => void;
-  onQuickCalibrateSample?: () => void;
-  isSamplePlan: boolean;
   labelMode: LabelMode;
   onChangeLabelMode: (mode: LabelMode) => void;
   onAutoLabelRooms: () => void;
@@ -84,6 +94,8 @@ interface InspectorPanelProps {
   activeTool: ToolMode;
   defaultDoorVariant: DoorVariant;
   onChangeDefaultDoorVariant: (variant: DoorVariant) => void;
+  openingDefaults: OpeningDefaults;
+  onUpdateOpeningDefaults: (patch: Partial<OpeningDefaults>) => void;
   selectedLabel: PlanLabel | null;
   onUpdateLabel: (id: string, patch: Partial<PlanLabel>) => void;
   onDeleteLabel: (id: string) => void;
@@ -92,11 +104,19 @@ interface InspectorPanelProps {
   onUpdateDimension: (id: string, patch: Partial<ManualDimension>) => void;
   onDeleteDimension: (id: string) => void;
   onCalibrateFromDimension: (dim: ManualDimension) => void;
+  detectedRooms: DetectedRoom[];
+  selectedArea: AreaMeasurement | null;
+  areaMeasurementsCount: number;
+  onUpdateAreaMeasurement: (id: string, patch: Partial<AreaMeasurement>) => void;
+  onDeleteAreaMeasurement: (id: string) => void;
   roomScheduleRows: RoomScheduleRow[];
   totalRoomAreaSqM: number;
+  scheduleSummary: ScheduleSummaryMetrics;
   hoveredRoomId: string | null;
   onHoverRoom: (roomId: string | null) => void;
   onSelectRoomRow: (row: RoomScheduleRow) => void;
+  northAngleDeg: number;
+  onChangeNorthAngle: (deg: number) => void;
 }
 
 const UNITS: UnitType[] = ['m', 'cm', 'mm', 'ft'];
@@ -106,8 +126,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onChangeUnit,
   onToggleCalibrationLock,
   onStartCalibrate,
-  onQuickCalibrateSample,
-  isSamplePlan,
   labelMode,
   onChangeLabelMode,
   onAutoLabelRooms,
@@ -137,6 +155,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   activeTool,
   defaultDoorVariant,
   onChangeDefaultDoorVariant,
+  openingDefaults,
+  onUpdateOpeningDefaults,
   selectedLabel,
   onUpdateLabel,
   onDeleteLabel,
@@ -145,16 +165,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onUpdateDimension,
   onDeleteDimension,
   onCalibrateFromDimension,
+  detectedRooms,
+  selectedArea,
+  areaMeasurementsCount,
+  onUpdateAreaMeasurement,
+  onDeleteAreaMeasurement,
   roomScheduleRows,
   totalRoomAreaSqM,
+  scheduleSummary,
   hoveredRoomId,
   onHoverRoom,
   onSelectRoomRow,
+  northAngleDeg,
+  onChangeNorthAngle,
 }) => {
+  const formatUnitInput = (meters: number, unit: UnitType) => {
+    const val = metersToUnit(meters, unit);
+    return unit === 'm' || unit === 'ft'
+      ? val.toFixed(2)
+      : Math.round(val).toString();
+  };
+
   const [lengthInput, setLengthInput] = useState('');
   const [openingWidthInput, setOpeningWidthInput] = useState('');
+  const [openingHeightInput, setOpeningHeightInput] = useState('');
+  const [openingSillInput, setOpeningSillInput] = useState('');
+  const [defaultDoorWidthDraft, setDefaultDoorWidthDraft] = useState('');
+  const [defaultDoorHeightDraft, setDefaultDoorHeightDraft] = useState('');
+  const [defaultWindowWidthDraft, setDefaultWindowWidthDraft] = useState('');
+  const [defaultWindowHeightDraft, setDefaultWindowHeightDraft] = useState('');
+  const [defaultWindowSillDraft, setDefaultWindowSillDraft] = useState('');
   const [pointXInput, setPointXInput] = useState('');
   const [pointYInput, setPointYInput] = useState('');
+  const [compassDragging, setCompassDragging] = useState(false);
 
   useEffect(() => {
     if (!selectedWall) {
@@ -176,17 +219,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   useEffect(() => {
     if (!selectedOpening) {
       setOpeningWidthInput('');
+      setOpeningHeightInput('');
+      setOpeningSillInput('');
       return;
     }
-    const val = metersToUnit(selectedOpening.widthMeters, calibration.unit);
     setOpeningWidthInput(
-      calibration.unit === 'm'
-        ? val.toFixed(2)
-        : calibration.unit === 'ft'
-        ? val.toFixed(2)
-        : Math.round(val).toString()
+      formatUnitInput(selectedOpening.widthMeters, calibration.unit)
+    );
+    const defHeight = selectedOpening.kind === 'door' ? 2.1 : 1.2;
+    setOpeningHeightInput(
+      formatUnitInput(selectedOpening.heightMeters ?? defHeight, calibration.unit)
+    );
+    setOpeningSillInput(
+      formatUnitInput(selectedOpening.sillHeightMeters ?? 0.9, calibration.unit)
     );
   }, [selectedOpening, calibration.unit]);
+
+  useEffect(() => {
+    setDefaultDoorWidthDraft(
+      formatUnitInput(openingDefaults.doorWidthMeters, calibration.unit)
+    );
+    setDefaultDoorHeightDraft(
+      formatUnitInput(openingDefaults.doorHeightMeters, calibration.unit)
+    );
+    setDefaultWindowWidthDraft(
+      formatUnitInput(openingDefaults.windowWidthMeters, calibration.unit)
+    );
+    setDefaultWindowHeightDraft(
+      formatUnitInput(openingDefaults.windowHeightMeters, calibration.unit)
+    );
+    setDefaultWindowSillDraft(
+      formatUnitInput(openingDefaults.windowSillMeters, calibration.unit)
+    );
+  }, [openingDefaults, calibration.unit]);
 
   useEffect(() => {
     if (!selectedWall) {
@@ -225,47 +290,248 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     }
   };
 
-  const handleApplyOpeningWidth = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleApplyOpeningDimensions = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!selectedOpening) return;
-    const parsed = parseFloat(openingWidthInput);
-    if (Number.isFinite(parsed) && parsed > 0) {
-      const meters = Math.max(0.3, Math.min(6, unitToMeters(parsed, calibration.unit)));
-      onUpdateOpening(selectedOpening.id, { widthMeters: meters });
+    const patch: Partial<WallOpening> = {};
+    const parsedW = parseFloat(openingWidthInput);
+    if (Number.isFinite(parsedW) && parsedW > 0) {
+      patch.widthMeters = Math.max(
+        0.3,
+        Math.min(6, unitToMeters(parsedW, calibration.unit))
+      );
+    }
+    const parsedH = parseFloat(openingHeightInput);
+    if (Number.isFinite(parsedH) && parsedH > 0) {
+      patch.heightMeters = Math.max(
+        0.3,
+        Math.min(4, unitToMeters(parsedH, calibration.unit))
+      );
+    }
+    if (selectedOpening.kind === 'window') {
+      const parsedS = parseFloat(openingSillInput);
+      if (Number.isFinite(parsedS) && parsedS >= 0) {
+        patch.sillHeightMeters = Math.max(
+          0,
+          Math.min(3, unitToMeters(parsedS, calibration.unit))
+        );
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      onUpdateOpening(selectedOpening.id, patch);
     }
   };
+
+  const updateNorthFromDialEvent = (
+    e: React.PointerEvent<SVGSVGElement> | React.MouseEvent<SVGSVGElement>,
+    snapStep = 5
+  ) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = e.clientX - cx;
+    const dy = e.clientY - cy;
+    if (Math.hypot(dx, dy) < 4) return;
+    const rawDeg = ((Math.atan2(dx, -dy) * 180) / Math.PI + 360) % 360;
+    const step = e.shiftKey ? 1 : snapStep;
+    const snapped = normalizeNorthAngle(Math.round(rawDeg / step) * step);
+    onChangeNorthAngle(snapped);
+  };
+
+  const normalizedNorth = normalizeNorthAngle(northAngleDeg);
 
   return (
     <aside
       aria-label="Properties and calibration inspector"
-      className="w-84 bg-white border-l border-slate-200 overflow-y-auto shrink-0 divide-y divide-slate-200"
+      className="w-[424px] bg-white border-l border-slate-200 flex flex-col min-h-0 shrink-0 overflow-y-auto divide-y divide-slate-200"
     >
-      {/* 1. Persistent Real-Time Room Schedule & Total Area Table */}
-      <section className="p-4 space-y-2.5" aria-label="Room schedule">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="font-display text-xs font-semibold text-slate-900">
-            Room Schedule
-          </h2>
+      {/* 1. Persistent Real-Time Room Schedule & Direction-Wise Envelope Breakdown */}
+      <section className="p-4 space-y-3" aria-label="Room schedule">
+        <div className="flex items-baseline justify-between gap-2">
+          <div>
+            <h2 className="font-display text-xs font-semibold text-slate-900">
+              Room Schedule
+            </h2>
+            <p className="text-[11px] text-slate-500">
+              Room-wise carpet, direction-wise outer walls &amp; openings
+            </p>
+          </div>
           <span
             data-testid="total-room-area"
-            className="text-xs font-mono tabular-nums font-semibold text-blue-700"
+            className="text-xs font-mono tabular-nums font-semibold text-blue-700 whitespace-nowrap shrink-0"
           >
             Total {formatArea(totalRoomAreaSqM, calibration.unit)}
           </span>
         </div>
 
-        <div className="border border-slate-200 rounded-md overflow-hidden">
-          <table className="w-full text-xs border-collapse">
+        {/* Manual Adjustable Direction Compass */}
+        <div
+          data-testid="compass-control"
+          className="rounded-md border border-slate-200 bg-slate-50/70 p-2.5 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Compass className="w-3.5 h-3.5 text-slate-700 shrink-0" />
+              <span className="text-xs font-medium text-slate-900">
+                Compass North
+              </span>
+              <span
+                data-testid="compass-angle-readout"
+                className="text-[11px] font-mono tabular-nums text-slate-600"
+              >
+                {Math.round(normalizedNorth)}°
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => onChangeNorthAngle(0)}
+              data-testid="compass-reset-btn"
+              data-tooltip="Reset compass North back to 0° (top of drawing sheet)"
+              className="text-[11px] font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Reset 0°
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <svg
+              viewBox="0 0 64 64"
+              data-testid="compass-dial-svg"
+              role="slider"
+              aria-label="Manual compass North angle dial"
+              aria-valuemin={0}
+              aria-valuemax={359}
+              aria-valuenow={Math.round(normalizedNorth)}
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setCompassDragging(true);
+                updateNorthFromDialEvent(e);
+              }}
+              onPointerMove={(e) => {
+                if (compassDragging) updateNorthFromDialEvent(e);
+              }}
+              onPointerUp={(e) => {
+                if (compassDragging) {
+                  setCompassDragging(false);
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              }}
+              className="w-14 h-14 shrink-0 cursor-pointer select-none"
+            >
+              <circle cx="32" cy="32" r="28" fill="#FFFFFF" stroke="#CBD5E1" strokeWidth="1.25" />
+              <line x1="32" y1="6" x2="32" y2="10" stroke="#94A3B8" strokeWidth="1.2" />
+              <line x1="58" y1="32" x2="54" y2="32" stroke="#94A3B8" strokeWidth="1.2" />
+              <line x1="32" y1="58" x2="32" y2="54" stroke="#94A3B8" strokeWidth="1.2" />
+              <line x1="6" y1="32" x2="10" y2="32" stroke="#94A3B8" strokeWidth="1.2" />
+              <g transform={`translate(32, 32) rotate(${normalizedNorth})`}>
+                <polygon points="0,-22 -4.5,0 0,-3 4.5,0" fill="#DC2626" />
+                <polygon points="0,20 -4,0 0,3 4,0" fill="#94A3B8" />
+                <circle cx="0" cy="0" r="2.5" fill="#0F172A" />
+                <text
+                  x="0"
+                  y="-12"
+                  textAnchor="middle"
+                  fontSize="7.5"
+                  fontWeight="700"
+                  fill="#0F172A"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  N
+                </text>
+              </g>
+            </svg>
+
+            <div className="flex-1 min-w-0 space-y-1.5">
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeNorthAngle(normalizedNorth - 15)}
+                  data-testid="compass-ccw-btn"
+                  data-tooltip="Rotate compass North 15° counter-clockwise"
+                  className="px-2 py-1 text-[11px] font-mono font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  -15°
+                </button>
+                <input
+                  type="number"
+                  min={0}
+                  max={359}
+                  step={1}
+                  aria-label="Compass North angle in degrees"
+                  data-testid="compass-angle-input"
+                  value={Math.round(normalizedNorth)}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      onChangeNorthAngle(v);
+                    }
+                  }}
+                  className="w-full min-w-0 px-2 py-1 text-xs text-center font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => onChangeNorthAngle(normalizedNorth + 15)}
+                  data-testid="compass-cw-btn"
+                  data-tooltip="Rotate compass North 15° clockwise"
+                  className="px-2 py-1 text-[11px] font-mono font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  +15°
+                </button>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    { label: 'Top N', deg: 0 },
+                    { label: 'Right N', deg: 90 },
+                    { label: 'Btm N', deg: 180 },
+                    { label: 'Left N', deg: 270 },
+                  ] as const
+                ).map((preset) => {
+                  const active = Math.abs(normalizedNorth - preset.deg) < 0.5;
+                  return (
+                    <button
+                      key={preset.deg}
+                      type="button"
+                      onClick={() => onChangeNorthAngle(preset.deg)}
+                      aria-pressed={active}
+                      data-tooltip={`Set sheet ${preset.label.replace(' N', '')} edge as Compass North (${preset.deg}°)`}
+                      className={`py-1 text-[10px] font-mono font-medium rounded border whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Room-Wise Schedule Table */}
+        <div
+          data-testid="room-schedule-table"
+          className="border border-slate-200 rounded-md overflow-hidden"
+        >
+          <table className="w-full text-[11px] border-collapse">
             <thead>
               <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <th scope="col" className="text-left font-medium px-2.5 py-2">
-                  Label
+                <th scope="col" className="text-left font-medium px-2 py-1.5">
+                  Room
                 </th>
-                <th scope="col" className="text-right font-medium px-2 py-2">
-                  Dimension
+                <th scope="col" className="text-right font-medium px-1.5 py-1.5 whitespace-nowrap">
+                  Carpet
                 </th>
-                <th scope="col" className="text-right font-medium px-2.5 py-2">
-                  Area
+                <th scope="col" className="text-right font-medium px-1.5 py-1.5 whitespace-nowrap">
+                  Outer Wall
+                </th>
+                <th scope="col" className="text-right font-medium px-1.5 py-1.5 whitespace-nowrap">
+                  Windows
+                </th>
+                <th scope="col" className="text-right font-medium px-2 py-1.5 whitespace-nowrap">
+                  Doors
                 </th>
               </tr>
             </thead>
@@ -273,49 +539,112 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {roomScheduleRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={3}
+                    colSpan={5}
                     className="px-2.5 py-3 text-center text-slate-500 leading-relaxed"
                   >
-                    Connect walls into closed rooms to calculate live room dimensions and total area.
+                    Connect walls into closed rooms or use Measure Area (A) to populate the room-wise schedule.
                   </td>
                 </tr>
               ) : (
                 roomScheduleRows.map((row) => {
                   const isHovered = hoveredRoomId === row.room.id;
+                  const outerDirs = COMPASS_DIRECTIONS.filter(
+                    (d) => (row.outerWallAreaByDir?.[d] ?? 0) > 0
+                  );
+                  const winDirs = COMPASS_DIRECTIONS.filter(
+                    (d) => (row.windowSummary?.countByDir?.[d] ?? 0) > 0
+                  );
                   return (
                     <tr
                       key={row.room.id}
+                      data-testid={`room-schedule-row-${row.room.id}`}
+                      data-measured={row.isMeasuredOverride ? 'true' : 'false'}
                       data-hovered={isHovered ? 'true' : 'false'}
                       onMouseEnter={() => onHoverRoom(row.room.id)}
                       onMouseLeave={() => onHoverRoom(null)}
                       onClick={() => onSelectRoomRow(row)}
-                      className={`transition-colors cursor-pointer ${
+                      className={`transition-colors cursor-pointer align-top ${
                         isHovered
                           ? 'bg-blue-100/80 text-blue-950'
                           : 'hover:bg-slate-50'
                       }`}
-                      title="Hover to highlight on drawing · Click to select or rename"
                     >
                       <td
-                        className={`px-2 py-2 font-medium max-w-[132px] truncate ${
+                        className={`px-2 py-2 font-medium max-w-[110px] ${
                           isHovered ? 'text-blue-900' : 'text-slate-900'
                         }`}
                       >
-                        {row.label}
+                        <span className="block truncate">{row.label}</span>
+                        <span className="block text-[10px] font-mono tabular-nums font-normal text-slate-500 whitespace-nowrap">
+                          {row.dimensionsFormatted}
+                        </span>
+                        {row.innerWallAreaSqM && row.innerWallAreaSqM > 0 ? (
+                          <span className="block text-[10px] font-mono tabular-nums font-normal text-slate-400 whitespace-nowrap">
+                            Inner {formatArea(row.innerWallAreaSqM, calibration.unit)}
+                          </span>
+                        ) : null}
+                        {row.isMeasuredOverride && (
+                          <span className="block text-[10px] font-normal text-violet-700">
+                            Measured
+                          </span>
+                        )}
                       </td>
                       <td
-                        className={`px-1.5 py-2 text-right font-mono tabular-nums whitespace-nowrap ${
-                          isHovered ? 'text-blue-800' : 'text-slate-600'
-                        }`}
-                      >
-                        {row.dimensionsFormatted}
-                      </td>
-                      <td
-                        className={`px-2 py-2 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                        className={`px-1.5 py-2 text-right font-mono tabular-nums font-semibold whitespace-nowrap ${
                           isHovered ? 'text-blue-950' : 'text-slate-900'
                         }`}
                       >
                         {row.areaFormatted}
+                      </td>
+                      <td className="px-1.5 py-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {outerDirs.length > 0 ? (
+                          <div className="space-y-0.5">
+                            {outerDirs.map((d) => (
+                              <div key={d}>
+                                <span className="font-semibold text-slate-900">{d}</span>{' '}
+                                <span>
+                                  {formatArea(row.outerWallAreaByDir![d]!, calibration.unit)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-1.5 py-2 text-right font-mono tabular-nums text-sky-800 whitespace-nowrap">
+                        {winDirs.length > 0 ? (
+                          <div className="space-y-0.5">
+                            {winDirs.map((d) => (
+                              <div key={d}>
+                                <span className="font-semibold">{d}</span>{' '}
+                                <span>
+                                  {row.windowSummary!.countByDir![d]}·
+                                  {formatArea(
+                                    row.windowSummary!.areaByDir?.[d] ?? 0,
+                                    calibration.unit
+                                  )}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                        {row.doorSummary && row.doorSummary.count > 0 ? (
+                          <div>
+                            <span className="font-semibold text-slate-900">
+                              {row.doorSummary.count}
+                            </span>
+                            <span className="block text-[10px] text-slate-500">
+                              {formatArea(row.doorSummary.areaMetersSq, calibration.unit)}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -324,17 +653,204 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </tbody>
             <tfoot>
               <tr className="bg-slate-50 border-t border-slate-200 font-semibold text-slate-900">
-                <td className="px-2.5 py-2">
-                  Total ({roomScheduleRows.length})
+                <td className="px-2 py-1.5">
+                  Rooms ({roomScheduleRows.length})
                 </td>
-                <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-500">
-                  —
-                </td>
-                <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                <td className="px-1.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap">
                   {formatArea(totalRoomAreaSqM, calibration.unit)}
+                </td>
+                <td className="px-1.5 py-1.5 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                  {formatArea(scheduleSummary.outerWallAreaSqM, calibration.unit)}
+                </td>
+                <td className="px-1.5 py-1.5 text-right font-mono tabular-nums text-sky-800 whitespace-nowrap">
+                  {scheduleSummary.windowCount > 0
+                    ? `${scheduleSummary.windowCount}·${formatArea(
+                        scheduleSummary.windowAreaSqM,
+                        calibration.unit
+                      )}`
+                    : '—'}
+                </td>
+                <td className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                  {scheduleSummary.doorCount > 0
+                    ? `${scheduleSummary.doorCount}·${formatArea(
+                        scheduleSummary.doorAreaSqM,
+                        calibration.unit
+                      )}`
+                    : '—'}
                 </td>
               </tr>
             </tfoot>
+          </table>
+        </div>
+
+        {/* Separated Direction-Wise Window & Outer Wall Breakdown */}
+        <div
+          data-testid="direction-schedule-table"
+          className="border border-slate-200 rounded-md overflow-hidden bg-slate-50/60"
+        >
+          <table className="w-full text-[11px] border-collapse">
+            <thead>
+              <tr className="bg-slate-100/80 border-b border-slate-200 text-slate-600">
+                <th scope="col" className="text-left font-medium px-2.5 py-1.5">
+                  Direction
+                </th>
+                <th scope="col" className="text-right font-medium px-2 py-1.5 whitespace-nowrap">
+                  Outer Wall Area
+                </th>
+                <th scope="col" className="text-right font-medium px-2 py-1.5 whitespace-nowrap">
+                  Windows
+                </th>
+                <th scope="col" className="text-right font-medium px-2.5 py-1.5 whitespace-nowrap">
+                  Window Area
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/70 bg-white">
+              {scheduleSummary.directionBreakdown.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={4}
+                    className="px-2.5 py-2.5 text-center text-slate-500"
+                  >
+                    No outer walls or windows placed yet.
+                  </td>
+                </tr>
+              ) : (
+                scheduleSummary.directionBreakdown.map((entry) => (
+                  <tr
+                    key={entry.direction}
+                    data-testid={`direction-row-${entry.direction}`}
+                  >
+                    <td className="px-2.5 py-1.5 font-mono font-semibold text-slate-900">
+                      {entry.direction}
+                    </td>
+                    <td
+                      data-testid={`direction-outer-area-${entry.direction}`}
+                      className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap"
+                    >
+                      {entry.outerWallCount > 0
+                        ? `${entry.outerWallCount} · ${formatArea(
+                            entry.outerWallAreaSqM,
+                            calibration.unit
+                          )}`
+                        : '—'}
+                    </td>
+                    <td
+                      data-testid={`direction-win-count-${entry.direction}`}
+                      className="px-2 py-1.5 text-right font-mono tabular-nums text-sky-700 whitespace-nowrap"
+                    >
+                      {entry.windowCount > 0 ? entry.windowCount : '—'}
+                    </td>
+                    <td
+                      data-testid={`direction-win-area-${entry.direction}`}
+                      className="px-2.5 py-1.5 text-right font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap"
+                    >
+                      {entry.windowCount > 0
+                        ? formatArea(entry.windowAreaSqM, calibration.unit)
+                        : '—'}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Wall & Opening Schedule Summary Totals */}
+        <div
+          data-testid="room-schedule-summary"
+          className="border border-slate-200 rounded-md overflow-hidden bg-slate-50/70"
+        >
+          <table className="w-full text-[11px] border-collapse">
+            <thead>
+              <tr className="bg-slate-100/80 border-b border-slate-200 text-slate-600">
+                <th scope="col" className="text-left font-medium px-2.5 py-1.5">
+                  Envelope &amp; Opening Totals
+                </th>
+                <th scope="col" className="text-right font-medium px-2 py-1.5">
+                  Qty / Dir
+                </th>
+                <th scope="col" className="text-right font-medium px-2.5 py-1.5">
+                  Total Area
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/70 bg-white">
+              <tr>
+                <td className="px-2.5 py-1.5 font-medium text-slate-800">
+                  Outer Walls
+                </td>
+                <td
+                  data-testid="schedule-outer-wall-dir"
+                  className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-600"
+                >
+                  {scheduleSummary.outerWallCount}
+                  {scheduleSummary.outerWallDirections.length > 0
+                    ? ` · ${scheduleSummary.outerWallDirections.join(', ')}`
+                    : ''}
+                </td>
+                <td
+                  data-testid="schedule-outer-wall-area"
+                  className="px-2.5 py-1.5 text-right font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap"
+                >
+                  {formatArea(scheduleSummary.outerWallAreaSqM, calibration.unit)}
+                </td>
+              </tr>
+              <tr>
+                <td className="px-2.5 py-1.5 font-medium text-slate-800">
+                  Inner Walls
+                </td>
+                <td
+                  data-testid="schedule-inner-wall-count"
+                  className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-600"
+                >
+                  {scheduleSummary.innerWallCount}
+                </td>
+                <td
+                  data-testid="schedule-inner-wall-area"
+                  className="px-2.5 py-1.5 text-right font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap"
+                >
+                  {formatArea(scheduleSummary.innerWallAreaSqM, calibration.unit)}
+                </td>
+              </tr>
+              <tr>
+                <td className="px-2.5 py-1.5 font-medium text-slate-800">
+                  Windows
+                </td>
+                <td
+                  data-testid="schedule-windows-meta"
+                  className="px-2 py-1.5 text-right font-mono tabular-nums text-sky-700"
+                >
+                  {scheduleSummary.windowCount}
+                  {scheduleSummary.windowDirections.length > 0
+                    ? ` · ${scheduleSummary.windowDirections.join(', ')}`
+                    : ''}
+                </td>
+                <td
+                  data-testid="schedule-windows-area"
+                  className="px-2.5 py-1.5 text-right font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap"
+                >
+                  {formatArea(scheduleSummary.windowAreaSqM, calibration.unit)}
+                </td>
+              </tr>
+              <tr>
+                <td className="px-2.5 py-1.5 font-medium text-slate-800">
+                  Doors
+                </td>
+                <td
+                  data-testid="schedule-doors-count"
+                  className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-600"
+                >
+                  {scheduleSummary.doorCount}
+                </td>
+                <td
+                  data-testid="schedule-doors-area"
+                  className="px-2.5 py-1.5 text-right font-mono tabular-nums font-medium text-slate-900 whitespace-nowrap"
+                >
+                  {formatArea(scheduleSummary.doorAreaSqM, calibration.unit)}
+                </td>
+              </tr>
+            </tbody>
           </table>
         </div>
       </section>
@@ -365,21 +881,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={onStartCalibrate}
+            data-tooltip="Pick two known points on the plan to set real-world drawing scale"
+            data-shortcut="C"
             className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-medium text-slate-900 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
           >
             <Ruler className="w-3.5 h-3.5 text-blue-600" />
             <span>Calibrate 2 Points on Plan</span>
           </button>
-
-          {isSamplePlan && onQuickCalibrateSample && (
-            <button
-              type="button"
-              onClick={onQuickCalibrateSample}
-              className="w-full px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-md hover:bg-blue-100 transition-colors cursor-pointer"
-            >
-              Match Sample Scale Bar (10.00 m)
-            </button>
-          )}
         </div>
 
         {/* Display Unit Segmented Switcher */}
@@ -392,6 +900,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 type="button"
                 onClick={() => onChangeUnit(u)}
                 aria-pressed={calibration.unit === u}
+                data-tooltip={`Display all lengths and areas in ${
+                  u === 'm'
+                    ? 'meters (m)'
+                    : u === 'cm'
+                    ? 'centimeters (cm)'
+                    : u === 'mm'
+                    ? 'millimeters (mm)'
+                    : 'feet & inches (ft)'
+                }`}
                 className={`py-1 text-xs font-mono font-medium rounded transition-colors cursor-pointer ${
                   calibration.unit === u
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -408,6 +925,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           type="button"
           onClick={onToggleCalibrationLock}
           aria-pressed={calibration.locked}
+          data-tooltip="Toggle whether existing wall dimensions scale proportionally when recalibrating"
           className="w-full flex items-center justify-between text-xs text-slate-700 py-1 hover:text-slate-900 cursor-pointer"
         >
           <span className="flex items-center gap-2">
@@ -444,6 +962,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               type="button"
               onClick={onDeleteSelectedGroup}
               aria-label="Delete selected group"
+              data-tooltip="Remove all currently selected walls and openings"
+              data-shortcut="Del"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 rounded-md hover:bg-red-700 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -462,6 +982,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   onClick={() => onNudgeSelectedGroup(-0.25, 0)}
                   aria-label="Move group left"
+                  data-tooltip="Nudge selected walls 0.25 m West (left)"
                   className="flex items-center justify-center py-1.5 text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
@@ -470,6 +991,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   onClick={() => onNudgeSelectedGroup(0, -0.25)}
                   aria-label="Move group up"
+                  data-tooltip="Nudge selected walls 0.25 m North (up)"
                   className="flex items-center justify-center py-1.5 text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                 >
                   <ArrowUp className="w-3.5 h-3.5" />
@@ -478,6 +1000,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   onClick={() => onNudgeSelectedGroup(0, 0.25)}
                   aria-label="Move group down"
+                  data-tooltip="Nudge selected walls 0.25 m South (down)"
                   className="flex items-center justify-center py-1.5 text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                 >
                   <ArrowDown className="w-3.5 h-3.5" />
@@ -486,6 +1009,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   type="button"
                   onClick={() => onNudgeSelectedGroup(0.25, 0)}
                   aria-label="Move group right"
+                  data-tooltip="Nudge selected walls 0.25 m East (right)"
                   className="flex items-center justify-center py-1.5 text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                 >
                   <ArrowRight className="w-3.5 h-3.5" />
@@ -496,6 +1020,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => onBatchSetSelectedWallsKind('outer')}
+                  data-tooltip="Convert all selected walls to structural Outer Walls"
                   className="px-2 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                 >
                   Set Outer Walls
@@ -503,6 +1028,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => onBatchSetSelectedWallsKind('inner')}
+                  data-tooltip="Convert all selected walls to Inner Partitions"
                   className="px-2 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
                 >
                   Set Inner Walls
@@ -514,6 +1040,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={onClearSelection}
+            data-tooltip="Deselect all currently selected walls and openings"
             className="w-full py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
           >
             Clear Selection
@@ -525,13 +1052,33 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       {selectedWall && (
         <section className="p-4 space-y-3 bg-blue-50/30">
           <div className="flex items-center justify-between">
-            <h2 className="font-display text-xs font-semibold text-slate-900">
-              Selected Wall
-            </h2>
+            <div>
+              <h2 className="font-display text-xs font-semibold text-slate-900">
+                Selected Wall
+              </h2>
+              <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                Area{' '}
+                {formatArea(
+                  pixelsToMeters(distance(selectedWall.start, selectedWall.end), calibration.pxPerMeter) *
+                    selectedWall.thicknessMeters,
+                  calibration.unit
+                )}
+                {selectedWall.kind === 'outer'
+                  ? ` · Facing ${getWallCompassDirection(
+                      selectedWall,
+                      detectedRooms,
+                      computePlanCenter(walls),
+                      northAngleDeg
+                    )}`
+                  : ''}
+              </p>
+            </div>
             <button
               type="button"
               onClick={() => onDeleteWall(selectedWall.id)}
               aria-label="Delete selected wall"
+              data-tooltip="Delete this wall segment and any openings hosted on it"
+              data-shortcut="Del"
               className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -551,6 +1098,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   })
                 }
                 aria-pressed={selectedWall.kind === k}
+                data-tooltip={
+                  k === 'outer'
+                    ? 'Set as thick structural Outer Wall'
+                    : 'Set as thinner Inner Partition wall'
+                }
                 className={`py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
                   selectedWall.kind === k
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -578,6 +1130,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               />
               <button
                 type="submit"
+                data-tooltip="Apply the entered wall length while keeping the start corner anchored"
                 className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
               >
                 Set
@@ -606,24 +1159,24 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <button
                 type="button"
                 onClick={() => onAlignWall(selectedWall.id, 'horizontal')}
+                data-tooltip="Level this wall exactly to horizontal (0°)"
                 className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
-                title="Level wall to horizontal (0°)"
               >
                 Align H
               </button>
               <button
                 type="button"
                 onClick={() => onAlignWall(selectedWall.id, 'vertical')}
+                data-tooltip="Plumb this wall exactly to vertical (90°)"
                 className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
-                title="Plumb wall to vertical (90°)"
               >
                 Align V
               </button>
               <button
                 type="button"
                 onClick={() => onSplitWall(selectedWall.id)}
+                data-tooltip="Split this wall into two connected segments at its midpoint"
                 className="px-2 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
-                title="Split wall into two connected segments at midpoint"
               >
                 Split
               </button>
@@ -677,6 +1230,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         isArmed ? null : { wallId: selectedWall.id, endpoint: ep }
                       )
                     }
+                    data-tooltip={`Arm the wall ${ep} point for Ctrl+Click or coordinate positioning`}
                     className={`py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
                       isArmed
                         ? 'bg-amber-500 text-white shadow-xs'
@@ -734,6 +1288,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </div>
               <button
                 type="submit"
+                data-tooltip="Move the armed endpoint to the entered X and Y plan coordinates"
                 className="px-2.5 py-1 text-xs font-medium text-white bg-slate-900 rounded hover:bg-slate-800 cursor-pointer"
               >
                 Move
@@ -775,13 +1330,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       )}
 
       {activeTool === 'door' && !selectedOpening && (
-        <section className="p-4 space-y-2.5 bg-blue-50/30">
+        <section className="p-4 space-y-3 bg-blue-50/30" aria-label="Door placement options">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-xs font-semibold text-slate-900">
               Door Placement Options
             </h2>
-            <span className="font-mono text-[11px] text-slate-500">
-              {defaultDoorVariant === 'double' ? '1.50 m' : '0.90 m'}
+            <span className="font-mono tabular-nums text-[11px] text-slate-600">
+              {formatUnitInput(openingDefaults.doorWidthMeters, calibration.unit)} ×{' '}
+              {formatUnitInput(openingDefaults.doorHeightMeters, calibration.unit)} {calibration.unit}
             </span>
           </div>
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
@@ -791,6 +1347,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 type="button"
                 onClick={() => onChangeDefaultDoorVariant(variant)}
                 aria-pressed={defaultDoorVariant === variant}
+                data-tooltip={`Place ${variant === 'single' ? 'a single-leaf swing door' : 'a double-leaf French door'} by default`}
                 className={`py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
                   defaultDoorVariant === variant
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -801,8 +1358,235 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               </button>
             ))}
           </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label
+                htmlFor="default-door-width"
+                className="block text-[11px] text-slate-600 mb-1"
+              >
+                Width ({calibration.unit})
+              </label>
+              <input
+                id="default-door-width"
+                data-testid="default-door-width-input"
+                type="number"
+                step="any"
+                min="0.3"
+                value={defaultDoorWidthDraft}
+                onChange={(e) => {
+                  setDefaultDoorWidthDraft(e.target.value);
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val) && val > 0) {
+                    const m = unitToMeters(val, calibration.unit);
+                    if (m >= 0.3 && m <= 6) {
+                      onUpdateOpeningDefaults({ doorWidthMeters: m });
+                    }
+                  }
+                }}
+                onBlur={() =>
+                  setDefaultDoorWidthDraft(
+                    formatUnitInput(openingDefaults.doorWidthMeters, calibration.unit)
+                  )
+                }
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="default-door-height"
+                className="block text-[11px] text-slate-600 mb-1"
+              >
+                Height ({calibration.unit})
+              </label>
+              <input
+                id="default-door-height"
+                data-testid="default-door-height-input"
+                type="number"
+                step="any"
+                min="0.5"
+                value={defaultDoorHeightDraft}
+                onChange={(e) => {
+                  setDefaultDoorHeightDraft(e.target.value);
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val) && val > 0) {
+                    const m = unitToMeters(val, calibration.unit);
+                    if (m >= 0.5 && m <= 4) {
+                      onUpdateOpeningDefaults({ doorHeightMeters: m });
+                    }
+                  }
+                }}
+                onBlur={() =>
+                  setDefaultDoorHeightDraft(
+                    formatUnitInput(openingDefaults.doorHeightMeters, calibration.unit)
+                  )
+                }
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {[0.8, 0.9, 1.0, 1.5].map((presetM) => {
+              const active = Math.abs(openingDefaults.doorWidthMeters - presetM) < 0.015;
+              return (
+                <button
+                  key={presetM}
+                  type="button"
+                  onClick={() => onUpdateOpeningDefaults({ doorWidthMeters: presetM })}
+                  data-tooltip={`Set default door width to ${formatUnitInput(presetM, calibration.unit)} ${calibration.unit}`}
+                  className={`py-1 text-[11px] font-mono tabular-nums rounded border cursor-pointer ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-600 font-medium'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {formatUnitInput(presetM, calibration.unit)}
+                </button>
+              );
+            })}
+          </div>
+
           <p className="text-[11px] text-slate-500">
             Click any wall to place a {defaultDoorVariant} door, then select it to rotate 90° or flip swing.
+          </p>
+        </section>
+      )}
+
+      {activeTool === 'window' && !selectedOpening && (
+        <section className="p-4 space-y-3 bg-sky-50/40" aria-label="Window placement options">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xs font-semibold text-slate-900">
+              Window Placement Options
+            </h2>
+            <span className="font-mono tabular-nums text-[11px] text-slate-600">
+              {formatUnitInput(openingDefaults.windowWidthMeters, calibration.unit)} ×{' '}
+              {formatUnitInput(openingDefaults.windowHeightMeters, calibration.unit)} {calibration.unit}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
+            <div>
+              <label
+                htmlFor="default-window-width"
+                className="block text-[11px] text-slate-600 mb-1"
+              >
+                Width ({calibration.unit})
+              </label>
+              <input
+                id="default-window-width"
+                data-testid="default-window-width-input"
+                type="number"
+                step="any"
+                min="0.3"
+                value={defaultWindowWidthDraft}
+                onChange={(e) => {
+                  setDefaultWindowWidthDraft(e.target.value);
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val) && val > 0) {
+                    const m = unitToMeters(val, calibration.unit);
+                    if (m >= 0.3 && m <= 6) {
+                      onUpdateOpeningDefaults({ windowWidthMeters: m });
+                    }
+                  }
+                }}
+                onBlur={() =>
+                  setDefaultWindowWidthDraft(
+                    formatUnitInput(openingDefaults.windowWidthMeters, calibration.unit)
+                  )
+                }
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="default-window-height"
+                className="block text-[11px] text-slate-600 mb-1"
+              >
+                Height ({calibration.unit})
+              </label>
+              <input
+                id="default-window-height"
+                data-testid="default-window-height-input"
+                type="number"
+                step="any"
+                min="0.3"
+                value={defaultWindowHeightDraft}
+                onChange={(e) => {
+                  setDefaultWindowHeightDraft(e.target.value);
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val) && val > 0) {
+                    const m = unitToMeters(val, calibration.unit);
+                    if (m >= 0.3 && m <= 4) {
+                      onUpdateOpeningDefaults({ windowHeightMeters: m });
+                    }
+                  }
+                }}
+                onBlur={() =>
+                  setDefaultWindowHeightDraft(
+                    formatUnitInput(openingDefaults.windowHeightMeters, calibration.unit)
+                  )
+                }
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="default-window-sill"
+                className="block text-[11px] text-slate-600 mb-1"
+              >
+                Sill ({calibration.unit})
+              </label>
+              <input
+                id="default-window-sill"
+                data-testid="default-window-sill-input"
+                type="number"
+                step="any"
+                min="0"
+                value={defaultWindowSillDraft}
+                onChange={(e) => {
+                  setDefaultWindowSillDraft(e.target.value);
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val) && val >= 0) {
+                    const m = unitToMeters(val, calibration.unit);
+                    if (m >= 0 && m <= 3) {
+                      onUpdateOpeningDefaults({ windowSillMeters: m });
+                    }
+                  }
+                }}
+                onBlur={() =>
+                  setDefaultWindowSillDraft(
+                    formatUnitInput(openingDefaults.windowSillMeters, calibration.unit)
+                  )
+                }
+                className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-4 gap-1">
+            {[0.6, 1.0, 1.2, 1.8].map((presetM) => {
+              const active = Math.abs(openingDefaults.windowWidthMeters - presetM) < 0.015;
+              return (
+                <button
+                  key={presetM}
+                  type="button"
+                  onClick={() => onUpdateOpeningDefaults({ windowWidthMeters: presetM })}
+                  data-tooltip={`Set default window width to ${formatUnitInput(presetM, calibration.unit)} ${calibration.unit}`}
+                  className={`py-1 text-[11px] font-mono tabular-nums rounded border cursor-pointer ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-600 font-medium'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {formatUnitInput(presetM, calibration.unit)}
+                </button>
+              );
+            })}
+          </div>
+
+          <p className="text-[11px] text-slate-500">
+            Hover over any wall and click to place a calibrated window frame with these dimensions.
           </p>
         </section>
       )}
@@ -810,13 +1594,34 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       {selectedOpening && (
         <section className="p-4 space-y-3 bg-blue-50/30">
           <div className="flex items-center justify-between">
-            <h2 className="font-display text-xs font-semibold text-slate-900">
-              Selected {selectedOpening.kind === 'door' ? 'Door' : 'Window'}
-            </h2>
+            <div>
+              <h2 className="font-display text-xs font-semibold text-slate-900">
+                Selected {selectedOpening.kind === 'door' ? 'Door' : 'Window'}
+              </h2>
+              {(() => {
+                const hostWall = walls.find((w) => w.id === selectedOpening.wallId);
+                const dir = hostWall
+                  ? getWallCompassDirection(
+                      hostWall,
+                      detectedRooms,
+                      computePlanCenter(walls),
+                      northAngleDeg
+                    )
+                  : null;
+                return (
+                  <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                    Area {formatArea(computeOpeningAreaSqM(selectedOpening), calibration.unit)}
+                    {selectedOpening.kind === 'window' && dir ? ` · Facing ${dir}` : ''}
+                  </p>
+                );
+              })()}
+            </div>
             <button
               type="button"
               onClick={() => onDeleteOpening(selectedOpening.id)}
               aria-label="Delete selected opening"
+              data-tooltip="Remove this door or window opening from the wall"
+              data-shortcut="Del"
               className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -841,6 +1646,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   })
                 }
                 aria-pressed={selectedOpening.kind === kind}
+                data-tooltip={
+                  kind === 'door'
+                    ? 'Convert this opening into a hinged Door'
+                    : 'Convert this opening into a glazed Window'
+                }
                 className={`py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
                   selectedOpening.kind === kind
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -877,6 +1687,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         });
                       }}
                       aria-pressed={activeVariant === variant}
+                      data-tooltip={
+                        variant === 'single'
+                          ? 'Use a single hinged door leaf'
+                          : 'Use symmetric double door leaves'
+                      }
                       className={`py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
                         activeVariant === variant
                           ? 'bg-white text-slate-900 shadow-xs'
@@ -891,26 +1706,77 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           )}
 
-          <form onSubmit={handleApplyOpeningWidth} className="space-y-1.5">
-            <label htmlFor="opening-width-input" className="block text-xs text-slate-600">
-              Opening Width ({calibration.unit})
-            </label>
-            <div className="flex gap-1.5">
-              <input
-                id="opening-width-input"
-                type="number"
-                step="any"
-                min="0.3"
-                value={openingWidthInput}
-                onChange={(e) => setOpeningWidthInput(e.target.value)}
-                className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-              />
-              <button
-                type="submit"
-                className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
-              >
-                Set
-              </button>
+          <form onSubmit={handleApplyOpeningDimensions} className="space-y-2">
+            <div className="space-y-1.5">
+              <label htmlFor="opening-width-input" className="block text-xs text-slate-600">
+                Opening Width ({calibration.unit})
+              </label>
+              <div className="flex gap-1.5">
+                <input
+                  id="opening-width-input"
+                  data-testid="selected-opening-width-input"
+                  type="number"
+                  step="any"
+                  min="0.3"
+                  value={openingWidthInput}
+                  onChange={(e) => setOpeningWidthInput(e.target.value)}
+                  className="flex-1 min-w-0 px-2.5 py-1.5 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+                <button
+                  type="submit"
+                  data-tooltip="Apply the entered width, height, and sill dimensions to this opening"
+                  className="px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
+                >
+                  Set
+                </button>
+              </div>
+            </div>
+
+            <div
+              className={`grid gap-2 ${
+                selectedOpening.kind === 'window' ? 'grid-cols-2' : 'grid-cols-1'
+              }`}
+            >
+              <div>
+                <label
+                  htmlFor="opening-height-input"
+                  className="block text-[11px] text-slate-600 mb-1"
+                >
+                  Height ({calibration.unit})
+                </label>
+                <input
+                  id="opening-height-input"
+                  data-testid="selected-opening-height-input"
+                  type="number"
+                  step="any"
+                  min="0.3"
+                  value={openingHeightInput}
+                  onChange={(e) => setOpeningHeightInput(e.target.value)}
+                  onBlur={() => handleApplyOpeningDimensions()}
+                  className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+              {selectedOpening.kind === 'window' && (
+                <div>
+                  <label
+                    htmlFor="opening-sill-input"
+                    className="block text-[11px] text-slate-600 mb-1"
+                  >
+                    Sill Height ({calibration.unit})
+                  </label>
+                  <input
+                    id="opening-sill-input"
+                    data-testid="selected-opening-sill-input"
+                    type="number"
+                    step="any"
+                    min="0"
+                    value={openingSillInput}
+                    onChange={(e) => setOpeningSillInput(e.target.value)}
+                    onBlur={() => handleApplyOpeningDimensions()}
+                    className="w-full px-2 py-1 text-xs font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+              )}
             </div>
           </form>
 
@@ -932,6 +1798,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         360,
                     })
                   }
+                  data-tooltip="Rotate door orientation 90° counter-clockwise"
                   className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5 text-blue-600" />
@@ -945,6 +1812,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         ((selectedOpening.rotationDeg ?? 0) + 90) % 360,
                     })
                   }
+                  data-tooltip="Rotate door orientation 90° clockwise"
+                  data-shortcut="R"
                   className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
                 >
                   <RotateCw className="w-3.5 h-3.5 text-blue-600" />
@@ -966,6 +1835,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       swingSide: selectedOpening.swingSide === 1 ? -1 : 1,
                     })
                   }
+                  data-tooltip="Flip which side of the wall the door leaf swings into"
                   className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
                 >
                   <ArrowLeftRight className="w-3.5 h-3.5 text-blue-600" />
@@ -983,6 +1853,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             : 'start',
                       })
                     }
+                    data-tooltip="Swap the door hinge to the opposite jamb"
                     className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
                   >
                     <ArrowLeftRight className="w-3.5 h-3.5 text-slate-600" />
@@ -1005,6 +1876,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               type="button"
               onClick={() => onDeleteLabel(selectedLabel.id)}
               aria-label="Delete selected label"
+              data-tooltip="Remove this room or callout label from the floor plan"
+              data-shortcut="Del"
               className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -1055,6 +1928,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               type="button"
               onClick={() => onDeleteDimension(selectedDimension.id)}
               aria-label="Delete selected measure line"
+              data-tooltip="Delete this manual measurement line"
+              data-shortcut="Del"
               className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -1119,6 +1994,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={() => onCalibrateFromDimension(selectedDimension)}
+            data-tooltip="Use this measured line as the reference span to calibrate the entire plan scale"
             className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-teal-900 bg-white border border-teal-300 rounded-md hover:bg-teal-50 cursor-pointer"
           >
             <Ruler className="w-3.5 h-3.5 text-teal-700" />
@@ -1153,24 +2029,149 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <p className="text-[11px] text-amber-900 leading-snug">
                 Plan is not calibrated yet (using ~100 px/m). Calibrate first for exact real-world measurements.
               </p>
-              <div className="flex flex-col gap-1.5">
-                <button
-                  type="button"
-                  onClick={onStartCalibrate}
-                  className="w-full px-2.5 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 rounded hover:bg-amber-100/60 cursor-pointer"
-                >
-                  Calibrate 2 Points (C)
-                </button>
-                {isSamplePlan && onQuickCalibrateSample && (
-                  <button
-                    type="button"
-                    onClick={onQuickCalibrateSample}
-                    className="w-full px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100 cursor-pointer"
+              <button
+                type="button"
+                onClick={onStartCalibrate}
+                data-tooltip="Switch to Calibrate Scale tool to set real-world scale from 2 known points"
+                data-shortcut="C"
+                className="w-full px-2.5 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 rounded hover:bg-amber-100/60 cursor-pointer"
+              >
+                Calibrate 2 Points (C)
+              </button>
+            </div>
+          )}
+        </section>
+      )}
+
+      {selectedArea && (
+        <section className="p-4 space-y-3 bg-violet-50/40" aria-label="Selected area measurement">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xs font-semibold text-slate-900">
+              Selected Area Measurement
+            </h2>
+            <button
+              type="button"
+              onClick={() => onDeleteAreaMeasurement(selectedArea.id)}
+              aria-label="Delete selected area measurement"
+              data-tooltip="Delete this custom measured area polygon and restore room auto-area"
+              data-shortcut="Del"
+              className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Delete</span>
+            </button>
+          </div>
+
+          {(() => {
+            const m = computeAreaMeasurementMetrics(
+              selectedArea.points,
+              calibration.pxPerMeter,
+              calibration.unit,
+              calibration.isCalibrated
+            );
+            return (
+              <div className="rounded-md bg-white border border-violet-200 px-3 py-2 space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-600">Measured Area</span>
+                  <span
+                    data-testid="selected-area-value"
+                    className="text-sm font-mono tabular-nums font-bold text-violet-800"
                   >
-                    Match Sample Scale Bar (10.00 m)
-                  </button>
-                )}
+                    {m.areaFormatted}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-slate-500 font-mono tabular-nums">
+                  <span>{m.dimensionsFormatted}</span>
+                  <span>
+                    Perim {formatDimension(m.perimeterMeters * calibration.pxPerMeter, calibration.pxPerMeter, calibration.unit, calibration.isCalibrated)}
+                  </span>
+                </div>
+                <div className="pt-1 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500 font-mono tabular-nums">
+                  <span>{selectedArea.points.length} vertices</span>
+                  <span>{calibration.pxPerMeter.toFixed(1)} px/m</span>
+                </div>
               </div>
+            );
+          })()}
+
+          <div>
+            <label htmlFor="edit-area-label" className="block text-xs text-slate-600 mb-1">
+              Zone / Room Name
+            </label>
+            <input
+              id="edit-area-label"
+              data-testid="selected-area-label-input"
+              type="text"
+              value={selectedArea.label ?? ''}
+              onChange={(e) =>
+                onUpdateAreaMeasurement(selectedArea.id, { label: e.target.value })
+              }
+              placeholder="e.g. Net Carpet Area"
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="area-target-room" className="block text-xs text-slate-600 mb-1">
+              Update Room Schedule Target
+            </label>
+            <select
+              id="area-target-room"
+              data-testid="area-target-room-select"
+              value={selectedArea.targetRoomId ?? ''}
+              onChange={(e) =>
+                onUpdateAreaMeasurement(selectedArea.id, {
+                  targetRoomId: e.target.value ? e.target.value : null,
+                })
+              }
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="">Standalone Room Schedule Entry</option>
+              {detectedRooms.map((r) => (
+                <option key={r.id} value={r.id}>
+                  Override {resolveRoomNameFromDrawing(r, [], [])} ({formatArea(r.areaMetersSq, calibration.unit)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Drag any corner handle to adjust polygon bounds, or drag inside the polygon to move it.
+          </p>
+        </section>
+      )}
+
+      {activeTool === 'area' && !selectedArea && (
+        <section className="p-4 space-y-2.5 bg-violet-50/40" aria-label="Area measurement options">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-xs font-semibold text-slate-900">
+              Area Measurement
+            </h2>
+            <span
+              className={`text-xs font-mono tabular-nums font-medium ${
+                calibration.isCalibrated ? 'text-violet-700' : 'text-amber-700'
+              }`}
+            >
+              {calibration.pxPerMeter.toFixed(1)} px/m
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-600 leading-relaxed">
+            Click polygon corners (snaps to inner wall corners). Click the start point, double-click, or press Enter to close and update the Room Schedule.
+          </p>
+          {!calibration.isCalibrated && (
+            <div className="rounded-md bg-amber-50 border border-amber-200 p-2.5 space-y-2">
+              <p className="text-[11px] text-amber-900 leading-snug">
+                Plan is not calibrated yet (using ~100 px/m). Calibrate first for exact carpet areas.
+              </p>
+              <button
+                type="button"
+                onClick={onStartCalibrate}
+                data-tooltip="Switch to Calibrate Scale tool to set real-world scale from 2 known points"
+                data-shortcut="C"
+                className="w-full px-2.5 py-1.5 text-xs font-medium text-amber-950 bg-white border border-amber-300 rounded hover:bg-amber-100/60 cursor-pointer"
+              >
+                Calibrate 2 Points (C)
+              </button>
             </div>
           )}
         </section>
@@ -1198,6 +2199,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               type="button"
               onClick={() => onChangeLabelMode(mode.id)}
               aria-pressed={labelMode === mode.id}
+              data-tooltip={
+                mode.id === 'auto'
+                  ? 'Show automatic room detection labels only'
+                  : mode.id === 'manual'
+                  ? 'Show manually placed callout labels only'
+                  : 'Display both automatic room labels and manual labels'
+              }
               className={`py-1.5 text-xs font-medium rounded transition-colors cursor-pointer ${
                 labelMode === mode.id
                   ? 'bg-white text-slate-900 shadow-xs'
@@ -1214,6 +2222,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             type="button"
             onClick={onAutoLabelRooms}
             disabled={walls.length < 3}
+            data-tooltip="Detect enclosed rooms and generate calibrated carpet-area labels automatically"
             className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
           >
             <Sparkles className="w-3.5 h-3.5 text-blue-600" />
@@ -1222,6 +2231,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <button
             type="button"
             onClick={onSwitchToManualLabelTool}
+            data-tooltip="Switch to Manual Label tool to click and place custom text on the plan"
+            data-shortcut="L"
             className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-800 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
           >
             <Tag className="w-3.5 h-3.5 text-slate-600" />
@@ -1349,11 +2360,41 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </label>
 
           <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+            <span className="font-medium text-slate-900">Master Snap (S)</span>
+            <input
+              type="checkbox"
+              checked={layers.snapEnabled}
+              onChange={(e) => onUpdateLayers({ snapEnabled: e.target.checked })}
+              className="accent-blue-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+            <span>Auto-weld corners & miter</span>
+            <input
+              type="checkbox"
+              checked={layers.autoWeldCorners}
+              onChange={(e) => onUpdateLayers({ autoWeldCorners: e.target.checked })}
+              className="accent-emerald-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
             <span>Endpoint & T-snap</span>
             <input
               type="checkbox"
               checked={layers.snapToEndpoints}
               onChange={(e) => onUpdateLayers({ snapToEndpoints: e.target.checked })}
+              className="accent-blue-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+            <span>Snap to 25cm grid</span>
+            <input
+              type="checkbox"
+              checked={layers.snapToGrid}
+              onChange={(e) => onUpdateLayers({ snapToGrid: e.target.checked })}
               className="accent-blue-600"
             />
           </label>
@@ -1405,9 +2446,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </dd>
           </div>
           <div className="flex items-center justify-between">
-            <dt className="text-slate-600">Measure Lines</dt>
+            <dt className="text-slate-600">Measure Lines / Areas</dt>
             <dd className="font-mono tabular-nums font-medium text-slate-900">
-              {dimensionsCount}
+              {dimensionsCount} / {areaMeasurementsCount}
             </dd>
           </div>
         </dl>

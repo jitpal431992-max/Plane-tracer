@@ -60,6 +60,7 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
             type="button"
             onClick={onCancel}
             aria-label="Close calibration dialog"
+            data-tooltip="Close calibration dialog without applying scale changes"
             className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -165,12 +166,14 @@ export const CalibrationModal: React.FC<CalibrationModalProps> = ({
             <button
               type="button"
               onClick={onCancel}
+              data-tooltip="Discard this calibration span and return to the canvas"
               className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
+              data-tooltip="Apply this real-world scale to walls, rooms, and measurements"
               className="px-4 py-2 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 rounded-md cursor-pointer"
             >
               Apply Calibration

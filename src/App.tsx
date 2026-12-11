@@ -4,15 +4,18 @@ import { DraftingCanvas } from './components/DraftingCanvas';
 import { ExportModal } from './components/ExportModal';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ToolRail } from './components/ToolRail';
+import { ButtonTooltipLayer } from './components/TooltipHelper';
 import { TopBar } from './components/TopBar';
 import type {
   ActiveWallPoint,
+  AreaMeasurement,
   CalibrationState,
   DoorVariant,
   DrawingTextHint,
   LabelMode,
   LayerSettings,
   ManualDimension,
+  OpeningDefaults,
   OpeningKind,
   PlanLabel,
   Point,
@@ -34,35 +37,44 @@ import {
 import {
   alignWallToAxis,
   buildRoomScheduleRows,
+  computeAreaMeasurementMetrics,
   computeCalibration,
   computeDimensionMetrics,
+  computeScheduleSummary,
   deleteSelectionGroup,
   detectClosedRooms,
+  distance,
   extractSvgTextHints,
   formatArea,
   metersToUnit,
+  moveAreaMeasurement,
   moveManualDimension,
   moveWallGroup,
+  normalizeNorthAngle,
+  pointInPolygon,
+  positionAreaVertex,
   positionDimensionEndpoint,
   positionWallPoint,
+  rescaleAreaMeasurementsForCalibration,
+  rescaleDimensionsForCalibration,
   rescaleGeometryForCalibration,
   resizeWallToLength,
   resolveRoomNameFromDrawing,
+  snapWeldPoint,
   splitWallAtMidpoint,
+  weldMovedWallGroup,
+  weldWallEndpoint,
 } from './utils/geometry';
-import {
-  SAMPLE_FLOOR_PLAN_SPEC,
-  SAMPLE_FLOOR_PLAN_TEXT_HINTS,
-  generateSampleFloorPlanDataUrl,
-} from './utils/samplePlan';
 
 const STORAGE_KEY = 'plantrace-studio-state-v1';
+const DEFAULT_SHEET_SIZE = { width: 1200, height: 820 };
 
 interface SnapshotState {
   walls: WallSegment[];
   openings: WallOpening[];
   labels: PlanLabel[];
   dimensions: ManualDimension[];
+  areaMeasurements: AreaMeasurement[];
 }
 
 const DEFAULT_CALIBRATION: CalibrationState = {
@@ -83,9 +95,19 @@ const DEFAULT_LAYERS: LayerSettings = {
   showRoomLabels: true,
   showManualLabels: true,
   showWallThickness: true,
+  snapEnabled: true,
   snapToGrid: false,
   snapToEndpoints: true,
+  autoWeldCorners: true,
   orthoLock: true,
+};
+
+const DEFAULT_OPENING_DEFAULTS: OpeningDefaults = {
+  doorWidthMeters: 0.9,
+  doorHeightMeters: 2.1,
+  windowWidthMeters: 1.2,
+  windowHeightMeters: 1.2,
+  windowSillMeters: 0.9,
 };
 
 function makeId(prefix: string): string {
@@ -95,15 +117,12 @@ function makeId(prefix: string): string {
 export default function App() {
   const [underlayDataUrl, setUnderlayDataUrl] = useState<string | null>(null);
   const [underlayImage, setUnderlayImage] = useState<HTMLImageElement | null>(null);
-  const [underlaySize, setUnderlaySize] = useState({
-    width: SAMPLE_FLOOR_PLAN_SPEC.width,
-    height: SAMPLE_FLOOR_PLAN_SPEC.height,
-  });
-  const [isSamplePlan, setIsSamplePlan] = useState(true);
+  const [underlaySize, setUnderlaySize] = useState(DEFAULT_SHEET_SIZE);
 
   const [walls, setWalls] = useState<WallSegment[]>([]);
   const [openings, setOpenings] = useState<WallOpening[]>([]);
   const [dimensions, setDimensions] = useState<ManualDimension[]>([]);
+  const [areaMeasurements, setAreaMeasurements] = useState<AreaMeasurement[]>([]);
   const [labels, setLabels] = useState<PlanLabel[]>([]);
   const [calibration, setCalibration] = useState<CalibrationState>(DEFAULT_CALIBRATION);
   const [labelMode, setLabelMode] = useState<LabelMode>('both');
@@ -114,6 +133,7 @@ export default function App() {
   const [selectedOpeningIds, setSelectedOpeningIds] = useState<string[]>([]);
   const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
   const [selectedDimensionId, setSelectedDimensionId] = useState<string | null>(null);
+  const [selectedAreaId, setSelectedAreaId] = useState<string | null>(null);
   const [activeWallPoint, setActiveWallPoint] = useState<ActiveWallPoint | null>(null);
   const [hoveredRoomId, setHoveredRoomId] = useState<string | null>(null);
   const [wallLineWeights, setWallLineWeights] = useState<WallLineWeights>({
@@ -122,9 +142,11 @@ export default function App() {
   });
   const [defaultDoorVariant, setDefaultDoorVariant] =
     useState<DoorVariant>('single');
-  const [drawingTextHints, setDrawingTextHints] = useState<DrawingTextHint[]>(
-    SAMPLE_FLOOR_PLAN_TEXT_HINTS
+  const [openingDefaults, setOpeningDefaults] = useState<OpeningDefaults>(
+    DEFAULT_OPENING_DEFAULTS
   );
+  const [drawingTextHints, setDrawingTextHints] = useState<DrawingTextHint[]>([]);
+  const [northAngleDeg, setNorthAngleDeg] = useState<number>(0);
 
   const [zoom, setZoom] = useState(0.85);
   const [pan, setPan] = useState<Point>({ x: 40, y: 40 });
@@ -164,14 +186,14 @@ export default function App() {
     img.onload = () => {
       setUnderlayImage(img);
       setUnderlaySize({
-        width: img.naturalWidth || SAMPLE_FLOOR_PLAN_SPEC.width,
-        height: img.naturalHeight || SAMPLE_FLOOR_PLAN_SPEC.height,
+        width: img.naturalWidth || DEFAULT_SHEET_SIZE.width,
+        height: img.naturalHeight || DEFAULT_SHEET_SIZE.height,
       });
     };
     img.src = underlayDataUrl;
   }, [underlayDataUrl]);
 
-  // Initialize from localStorage or sample floor plan
+  // Initialize from localStorage
   useEffect(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
@@ -180,6 +202,7 @@ export default function App() {
         if (Array.isArray(parsed.walls)) setWalls(parsed.walls);
         if (Array.isArray(parsed.openings)) setOpenings(parsed.openings);
         if (Array.isArray(parsed.dimensions)) setDimensions(parsed.dimensions);
+        if (Array.isArray(parsed.areaMeasurements)) setAreaMeasurements(parsed.areaMeasurements);
         if (Array.isArray(parsed.labels)) setLabels(parsed.labels);
         if (parsed.calibration) setCalibration(parsed.calibration);
         if (parsed.labelMode) setLabelMode(parsed.labelMode);
@@ -190,29 +213,22 @@ export default function App() {
         if (parsed.defaultDoorVariant === 'single' || parsed.defaultDoorVariant === 'double') {
           setDefaultDoorVariant(parsed.defaultDoorVariant);
         }
+        if (parsed.openingDefaults) {
+          setOpeningDefaults((prev) => ({ ...prev, ...parsed.openingDefaults }));
+        }
         if (Array.isArray(parsed.drawingTextHints)) {
           setDrawingTextHints(parsed.drawingTextHints);
-        } else if (parsed.isSamplePlan !== false) {
-          setDrawingTextHints(SAMPLE_FLOOR_PLAN_TEXT_HINTS);
         }
         if (parsed.underlayDataUrl) {
           setUnderlayDataUrl(parsed.underlayDataUrl);
-          setIsSamplePlan(Boolean(parsed.isSamplePlan));
-          if (!Array.isArray(parsed.drawingTextHints)) {
-            setDrawingTextHints(
-              parsed.isSamplePlan ? SAMPLE_FLOOR_PLAN_TEXT_HINTS : []
-            );
-          }
-          return;
+        }
+        if (typeof parsed.northAngleDeg === 'number') {
+          setNorthAngleDeg(normalizeNorthAngle(parsed.northAngleDeg));
         }
       }
     } catch {
       // Ignore corrupted localStorage
     }
-    const sampleUrl = generateSampleFloorPlanDataUrl();
-    setUnderlayDataUrl(sampleUrl);
-    setIsSamplePlan(true);
-    setDrawingTextHints(SAMPLE_FLOOR_PLAN_TEXT_HINTS);
   }, []);
 
   // Persist project state cleanly
@@ -222,15 +238,17 @@ export default function App() {
         walls,
         openings,
         dimensions,
+        areaMeasurements,
         labels,
         calibration,
         labelMode,
         layers,
         wallLineWeights,
         defaultDoorVariant,
-        underlayDataUrl: isSamplePlan ? null : underlayDataUrl,
-        isSamplePlan,
+        openingDefaults,
+        underlayDataUrl,
         drawingTextHints,
+        northAngleDeg,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -240,15 +258,17 @@ export default function App() {
     walls,
     openings,
     dimensions,
+    areaMeasurements,
     labels,
     calibration,
     labelMode,
     layers,
     wallLineWeights,
     defaultDoorVariant,
+    openingDefaults,
     underlayDataUrl,
-    isSamplePlan,
     drawingTextHints,
+    northAngleDeg,
   ]);
 
   const commitHistory = useCallback(
@@ -256,19 +276,21 @@ export default function App() {
       nextWalls: WallSegment[],
       nextLabels: PlanLabel[],
       nextOpenings: WallOpening[] = openings,
-      nextDimensions: ManualDimension[] = dimensions
+      nextDimensions: ManualDimension[] = dimensions,
+      nextAreaMeasurements: AreaMeasurement[] = areaMeasurements
     ) => {
       setPast((prev) => [
         ...prev.slice(-39),
-        { walls, openings, labels, dimensions },
+        { walls, openings, labels, dimensions, areaMeasurements },
       ]);
       setFuture([]);
       setWalls(nextWalls);
       setOpenings(nextOpenings);
       setLabels(nextLabels);
       setDimensions(nextDimensions);
+      setAreaMeasurements(nextAreaMeasurements);
     },
-    [walls, openings, labels, dimensions]
+    [walls, openings, labels, dimensions, areaMeasurements]
   );
 
   const clearAllSelections = useCallback(() => {
@@ -276,34 +298,43 @@ export default function App() {
     setSelectedOpeningIds([]);
     setSelectedLabelId(null);
     setSelectedDimensionId(null);
+    setSelectedAreaId(null);
     setActiveWallPoint(null);
   }, []);
 
   const handleUndo = useCallback(() => {
     if (past.length === 0) return;
     const prev = past[past.length - 1];
-    setFuture((f) => [{ walls, openings, labels, dimensions }, ...f]);
+    setFuture((f) => [
+      { walls, openings, labels, dimensions, areaMeasurements },
+      ...f,
+    ]);
     setPast((p) => p.slice(0, -1));
     setWalls(prev.walls);
     setOpenings(prev.openings);
     setLabels(prev.labels);
     setDimensions(prev.dimensions ?? []);
+    setAreaMeasurements(prev.areaMeasurements ?? []);
     clearAllSelections();
-  }, [past, walls, openings, labels, dimensions, clearAllSelections]);
+  }, [past, walls, openings, labels, dimensions, areaMeasurements, clearAllSelections]);
 
   const handleRedo = useCallback(() => {
     if (future.length === 0) return;
     const next = future[0];
-    setPast((p) => [...p, { walls, openings, labels, dimensions }]);
+    setPast((p) => [
+      ...p,
+      { walls, openings, labels, dimensions, areaMeasurements },
+    ]);
     setFuture((f) => f.slice(1));
     setWalls(next.walls);
     setOpenings(next.openings);
     setLabels(next.labels);
     setDimensions(next.dimensions ?? []);
+    setAreaMeasurements(next.areaMeasurements ?? []);
     clearAllSelections();
-  }, [future, walls, openings, labels, dimensions, clearAllSelections]);
+  }, [future, walls, openings, labels, dimensions, areaMeasurements, clearAllSelections]);
 
-  // Real-time closed room detection & room-wise schedule
+  // Real-time closed room detection (carpet area) & room-wise schedule
   const detectedRooms = useMemo(
     () => detectClosedRooms(walls, calibration.pxPerMeter),
     [walls, calibration.pxPerMeter]
@@ -315,14 +346,51 @@ export default function App() {
         detectedRooms,
         labels,
         calibration.unit,
-        drawingTextHints
+        drawingTextHints,
+        areaMeasurements,
+        calibration.pxPerMeter,
+        walls,
+        openings,
+        northAngleDeg
       ),
-    [detectedRooms, labels, calibration.unit, drawingTextHints]
+    [
+      detectedRooms,
+      labels,
+      calibration.unit,
+      drawingTextHints,
+      areaMeasurements,
+      calibration.pxPerMeter,
+      walls,
+      openings,
+      northAngleDeg,
+    ]
+  );
+
+  const scheduleSummary = useMemo(
+    () =>
+      computeScheduleSummary(
+        walls,
+        openings,
+        detectedRooms,
+        calibration.pxPerMeter,
+        northAngleDeg
+      ),
+    [walls, openings, detectedRooms, calibration.pxPerMeter, northAngleDeg]
   );
 
   const totalRoomAreaSqM = useMemo(
-    () => detectedRooms.reduce((sum, r) => sum + r.areaMetersSq, 0),
-    [detectedRooms]
+    () => roomScheduleRows.reduce((sum, r) => sum + r.areaMetersSq, 0),
+    [roomScheduleRows]
+  );
+
+  const handleSelectTool = useCallback(
+    (tool: ToolMode) => {
+      setActiveTool(tool);
+      if (tool !== 'select' && tool !== 'multi-select') {
+        clearAllSelections();
+      }
+    },
+    [clearAllSelections]
   );
 
   // Keyboard shortcuts
@@ -360,6 +428,16 @@ export default function App() {
           if (count > 1) {
             showNotice(`Deleted ${count} selected items`);
           }
+        } else if (selectedAreaId) {
+          e.preventDefault();
+          commitHistory(
+            walls,
+            labels,
+            openings,
+            dimensions,
+            areaMeasurements.filter((a) => a.id !== selectedAreaId)
+          );
+          setSelectedAreaId(null);
         } else if (selectedDimensionId) {
           e.preventDefault();
           commitHistory(
@@ -382,7 +460,7 @@ export default function App() {
       }
 
       if (
-        (selectedWallIds.length > 0 || selectedDimensionId) &&
+        (selectedWallIds.length > 0 || selectedDimensionId || selectedAreaId) &&
         (e.key === 'ArrowLeft' ||
           e.key === 'ArrowRight' ||
           e.key === 'ArrowUp' ||
@@ -397,6 +475,9 @@ export default function App() {
         if (selectedWallIds.length > 0) {
           const updated = moveWallGroup(walls, selectedWallIds, dx, dy);
           commitHistory(updated, labels, openings);
+        } else if (selectedAreaId) {
+          const updatedAreas = moveAreaMeasurement(areaMeasurements, selectedAreaId, dx, dy);
+          commitHistory(walls, labels, openings, dimensions, updatedAreas);
         } else if (selectedDimensionId) {
           const updatedDims = moveManualDimension(dimensions, selectedDimensionId, dx, dy);
           commitHistory(walls, labels, openings, updatedDims);
@@ -421,27 +502,38 @@ export default function App() {
         }
       }
       if (e.ctrlKey || e.metaKey) return;
-      if (key === 'v') setActiveTool('select');
-      else if (key === 'm') setActiveTool('multi-select');
-      else if (key === 'o') setActiveTool('outer-wall');
-      else if (key === 'i') setActiveTool('inner-wall');
-      else if (key === 'd') setActiveTool('door');
-      else if (key === 'w') setActiveTool('window');
-      else if (key === 'n') setActiveTool('dimension');
-      else if (key === 'c') setActiveTool('calibrate');
-      else if (key === 'l') setActiveTool('label');
-      else if (key === 'h') setActiveTool('pan');
+      if (key === 'v') handleSelectTool('select');
+      else if (key === 'm') handleSelectTool('multi-select');
+      else if (key === 'o') handleSelectTool('outer-wall');
+      else if (key === 'i') handleSelectTool('inner-wall');
+      else if (key === 'd') handleSelectTool('door');
+      else if (key === 'w') handleSelectTool('window');
+      else if (key === 'n') handleSelectTool('dimension');
+      else if (key === 'a') handleSelectTool('area');
+      else if (key === 'c') handleSelectTool('calibrate');
+      else if (key === 'l') handleSelectTool('label');
+      else if (key === 'h') handleSelectTool('pan');
+      else if (key === 's') {
+        setLayers((prev) => {
+          const nextSnap = !prev.snapEnabled;
+          showNotice(nextSnap ? 'Snapping ON' : 'Snapping OFF');
+          return { ...prev, snapEnabled: nextSnap };
+        });
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    areaMeasurements,
     calibration.pxPerMeter,
     commitHistory,
     dimensions,
     handleRedo,
+    handleSelectTool,
     handleUndo,
     labels,
     openings,
+    selectedAreaId,
     selectedDimensionId,
     selectedLabelId,
     selectedOpeningIds,
@@ -471,27 +563,12 @@ export default function App() {
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         setUnderlayDataUrl(reader.result);
-        setIsSamplePlan(false);
         setLayers((prev) => ({ ...prev, showUnderlay: true }));
         setFitNonce((n) => n + 1);
         showNotice(`Loaded floor plan: ${file.name}`);
       }
     };
     reader.readAsDataURL(file);
-  };
-
-  const handleLoadSample = () => {
-    const url = generateSampleFloorPlanDataUrl();
-    setUnderlayDataUrl(url);
-    setIsSamplePlan(true);
-    setDrawingTextHints(SAMPLE_FLOOR_PLAN_TEXT_HINTS);
-    setUnderlaySize({
-      width: SAMPLE_FLOOR_PLAN_SPEC.width,
-      height: SAMPLE_FLOOR_PLAN_SPEC.height,
-    });
-    setLayers((prev) => ({ ...prev, showUnderlay: true }));
-    setFitNonce((n) => n + 1);
-    showNotice('Loaded sample residence floor plan (10.00 m scale bar)');
   };
 
   const handleUpdateWallLineWeights = (patch: Partial<WallLineWeights>) => {
@@ -511,11 +588,38 @@ export default function App() {
     }
   };
 
+  const handleChangeDefaultDoorVariant = (variant: DoorVariant) => {
+    setDefaultDoorVariant(variant);
+    setOpeningDefaults((prev) => {
+      if (variant === 'double' && Math.abs(prev.doorWidthMeters - 0.9) < 0.05) {
+        return { ...prev, doorWidthMeters: 1.5 };
+      }
+      if (variant === 'single' && Math.abs(prev.doorWidthMeters - 1.5) < 0.05) {
+        return { ...prev, doorWidthMeters: 0.9 };
+      }
+      return prev;
+    });
+  };
+
+  const handleUpdateOpeningDefaults = (patch: Partial<OpeningDefaults>) => {
+    setOpeningDefaults((prev) => ({ ...prev, ...patch }));
+  };
+
   const handleAddWall = (start: Point, end: Point, kind: WallKind) => {
+    const weldTolPx = 18 / zoom;
+    const canWeld = layers.snapEnabled && layers.autoWeldCorners;
+    const weldedStart = canWeld
+      ? snapWeldPoint(start, walls, weldTolPx).point
+      : start;
+    const weldedEnd = canWeld
+      ? snapWeldPoint(end, walls, weldTolPx).point
+      : end;
+    if (distance(weldedStart, weldedEnd) < 2) return;
+
     const newWall: WallSegment = {
       id: makeId('wall'),
-      start,
-      end,
+      start: weldedStart,
+      end: weldedEnd,
       kind,
       thicknessMeters:
         kind === 'outer'
@@ -538,10 +642,14 @@ export default function App() {
       kind,
       widthMeters:
         kind === 'door'
-          ? defaultDoorVariant === 'double'
-            ? 1.5
-            : 0.9
-          : 1.2,
+          ? openingDefaults.doorWidthMeters
+          : openingDefaults.windowWidthMeters,
+      heightMeters:
+        kind === 'door'
+          ? openingDefaults.doorHeightMeters
+          : openingDefaults.windowHeightMeters,
+      sillHeightMeters:
+        kind === 'window' ? openingDefaults.windowSillMeters : undefined,
       swingSide: 1,
       doorVariant: kind === 'door' ? defaultDoorVariant : undefined,
       hingeEnd: kind === 'door' ? 'start' : undefined,
@@ -608,8 +716,16 @@ export default function App() {
     newPoint: Point,
     commit: boolean
   ) => {
-    const updated = positionWallPoint(walls, id, endpoint, newPoint);
+    const weldTolPx = 18 / zoom;
+    const canWeld = layers.snapEnabled && layers.autoWeldCorners;
+    const targetPoint = canWeld
+      ? snapWeldPoint(newPoint, walls, weldTolPx, id).point
+      : newPoint;
+    let updated = positionWallPoint(walls, id, endpoint, targetPoint);
     if (commit) {
+      if (canWeld) {
+        updated = weldWallEndpoint(updated, id, endpoint, weldTolPx);
+      }
       commitHistory(updated, labels, openings);
     } else {
       setWalls(updated);
@@ -623,7 +739,7 @@ export default function App() {
     commit: boolean
   ) => {
     const origMap = new Map(origWalls.map((w) => [w.id, w]));
-    const updated = walls.map((w) => {
+    let updated = walls.map((w) => {
       const orig = origMap.get(w.id);
       if (!orig) return w;
       return {
@@ -633,6 +749,13 @@ export default function App() {
       };
     });
     if (commit) {
+      if (layers.snapEnabled && layers.autoWeldCorners) {
+        updated = weldMovedWallGroup(
+          updated,
+          origWalls.map((w) => w.id),
+          18 / zoom
+        );
+      }
       commitHistory(updated, labels, openings);
     } else {
       setWalls(updated);
@@ -852,6 +975,118 @@ export default function App() {
     if (selectedDimensionId === id) setSelectedDimensionId(null);
   };
 
+  const handleAddAreaMeasurement = useCallback(
+    (points: Point[]) => {
+      if (points.length < 3) return;
+      const metrics = computeAreaMeasurementMetrics(
+        points,
+        calibration.pxPerMeter,
+        calibration.unit,
+        calibration.isCalibrated
+      );
+      if (metrics.areaPx < 25) return;
+
+      const enclosingRoom = detectedRooms.find((r) =>
+        pointInPolygon(metrics.centroid, r.polygon)
+      );
+      const newArea: AreaMeasurement = {
+        id: makeId('area'),
+        points: points.map((p) => ({ ...p })),
+        targetRoomId: enclosingRoom ? enclosingRoom.id : null,
+      };
+      commitHistory(walls, labels, openings, dimensions, [...areaMeasurements, newArea]);
+      setSelectedAreaId(newArea.id);
+      setSelectedDimensionId(null);
+      setSelectedWallIds([]);
+      setSelectedOpeningIds([]);
+      setSelectedLabelId(null);
+      setActiveWallPoint(null);
+      setActiveTool('select');
+
+      if (enclosingRoom) {
+        const roomName = resolveRoomNameFromDrawing(
+          enclosingRoom,
+          drawingTextHints,
+          labels.filter((l) => l.source === 'manual')
+        );
+        showNotice(`Updated ${roomName} carpet area: ${metrics.areaFormatted}`);
+      } else {
+        showNotice(`Measured area ${metrics.areaFormatted} added to Room Schedule`);
+      }
+    },
+    [
+      areaMeasurements,
+      calibration.isCalibrated,
+      calibration.pxPerMeter,
+      calibration.unit,
+      commitHistory,
+      detectedRooms,
+      dimensions,
+      drawingTextHints,
+      labels,
+      openings,
+      showNotice,
+      walls,
+    ]
+  );
+
+  const handleMoveAreaVertex = (
+    id: string,
+    vertexIndex: number,
+    newPoint: Point,
+    commit: boolean
+  ) => {
+    const updated = positionAreaVertex(areaMeasurements, id, vertexIndex, newPoint);
+    if (commit) {
+      commitHistory(walls, labels, openings, dimensions, updated);
+    } else {
+      setAreaMeasurements(updated);
+    }
+  };
+
+  const handleMoveAreaBody = (
+    id: string,
+    origPoints: Point[],
+    dx: number,
+    dy: number,
+    commit: boolean
+  ) => {
+    const updated = areaMeasurements.map((a) =>
+      a.id === id
+        ? {
+            ...a,
+            points: origPoints.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })),
+          }
+        : a
+    );
+    if (commit) {
+      commitHistory(walls, labels, openings, dimensions, updated);
+    } else {
+      setAreaMeasurements(updated);
+    }
+  };
+
+  const handleUpdateAreaMeasurement = (id: string, patch: Partial<AreaMeasurement>) => {
+    commitHistory(
+      walls,
+      labels,
+      openings,
+      dimensions,
+      areaMeasurements.map((a) => (a.id === id ? { ...a, ...patch } : a))
+    );
+  };
+
+  const handleDeleteAreaMeasurement = (id: string) => {
+    commitHistory(
+      walls,
+      labels,
+      openings,
+      dimensions,
+      areaMeasurements.filter((a) => a.id !== id)
+    );
+    if (selectedAreaId === id) setSelectedAreaId(null);
+  };
+
   const handleDeleteLabel = (id: string) => {
     commitHistory(
       walls,
@@ -862,8 +1097,19 @@ export default function App() {
   };
 
   const handleSelectRoomRow = (row: RoomScheduleRow) => {
+    if (row.areaMeasurementId) {
+      setSelectedAreaId(row.areaMeasurementId);
+      setSelectedDimensionId(null);
+      setSelectedLabelId(null);
+      setSelectedWallIds([]);
+      setSelectedOpeningIds([]);
+      setActiveWallPoint(null);
+      setActiveTool('select');
+      return;
+    }
     if (row.matchedLabelId) {
       setSelectedLabelId(row.matchedLabelId);
+      setSelectedAreaId(null);
       setSelectedWallIds([]);
       setSelectedOpeningIds([]);
       setActiveWallPoint(null);
@@ -881,6 +1127,7 @@ export default function App() {
     };
     commitHistory(walls, [...labels, lbl], openings);
     setSelectedLabelId(lbl.id);
+    setSelectedAreaId(null);
     setSelectedWallIds([]);
     setSelectedOpeningIds([]);
     setActiveWallPoint(null);
@@ -995,13 +1242,28 @@ export default function App() {
 
     let nextWalls = walls;
     let nextLabels = labels;
+    let nextDimensions = dimensions;
+    let nextAreaMeasurements = areaMeasurements;
 
-    if (preserveExistingDimensions && walls.length > 0) {
+    if (
+      preserveExistingDimensions &&
+      (walls.length > 0 || dimensions.length > 0 || areaMeasurements.length > 0)
+    ) {
       const factor = nextCal.pxPerMeter / oldPxPerMeter;
       nextWalls = rescaleGeometryForCalibration(walls, oldPxPerMeter, nextCal.pxPerMeter, {
         x: 0,
         y: 0,
       });
+      nextDimensions = rescaleDimensionsForCalibration(dimensions, oldPxPerMeter, nextCal.pxPerMeter, {
+        x: 0,
+        y: 0,
+      });
+      nextAreaMeasurements = rescaleAreaMeasurementsForCalibration(
+        areaMeasurements,
+        oldPxPerMeter,
+        nextCal.pxPerMeter,
+        { x: 0, y: 0 }
+      );
       nextLabels = labels.map((l) => ({
         ...l,
         position: { x: l.position.x * factor, y: l.position.y * factor },
@@ -1027,52 +1289,27 @@ export default function App() {
     }
 
     setCalibration(nextCal);
-    if (nextWalls !== walls || nextLabels !== labels) {
-      commitHistory(nextWalls, nextLabels, openings, dimensions);
+    if (
+      nextWalls !== walls ||
+      nextLabels !== labels ||
+      nextDimensions !== dimensions ||
+      nextAreaMeasurements !== areaMeasurements
+    ) {
+      commitHistory(nextWalls, nextLabels, openings, nextDimensions, nextAreaMeasurements);
     }
     setPendingCalibrationSpan(null);
-    setActiveTool(dimensions.length > 0 && walls.length === 0 ? 'dimension' : 'outer-wall');
+    setActiveTool(
+      areaMeasurements.length > 0 && walls.length === 0
+        ? 'area'
+        : dimensions.length > 0 && walls.length === 0
+        ? 'dimension'
+        : 'outer-wall'
+    );
     showNotice(
       `Calibrated at ${nextCal.pxPerMeter.toFixed(1)} px/m (${realDistance} ${unit})${
         preserveExistingDimensions && walls.length > 0 ? ' · Wall dimensions preserved' : ''
       }`
     );
-  };
-
-  const handleQuickCalibrateSample = () => {
-    const { scaleBar } = SAMPLE_FLOOR_PLAN_SPEC;
-    const nextCal = computeCalibration(
-      { x: scaleBar.startX, y: scaleBar.startY },
-      { x: scaleBar.endX, y: scaleBar.endY },
-      scaleBar.meters,
-      calibration.unit === 'ft' ? 'ft' : 'm',
-      calibration
-    );
-    const finalCal: CalibrationState = {
-      ...nextCal,
-      pxPerMeter: (scaleBar.endX - scaleBar.startX) / scaleBar.meters,
-      unit: calibration.unit,
-    };
-    setCalibration(finalCal);
-
-    const existingAuto = labels.filter((l) => l.source === 'auto');
-    if (existingAuto.length > 0 && walls.length >= 3) {
-      const rooms = detectClosedRooms(walls, finalCal.pxPerMeter);
-      const manualOnly = labels.filter((l) => l.source === 'manual');
-      setLabels([
-        ...manualOnly,
-        ...rooms.map((room) => ({
-          id: makeId('room'),
-          position: room.centroid,
-          text: resolveRoomNameFromDrawing(room, drawingTextHints, manualOnly),
-          subtext: formatArea(room.areaMetersSq, finalCal.unit),
-          source: 'auto' as const,
-          kind: 'room' as const,
-          fontSize: 13,
-        })),
-      ]);
-    }
-    showNotice(`Calibrated to sample 10.00 m scale bar (${finalCal.pxPerMeter.toFixed(1)} px/m)`);
   };
 
   const handleChangeUnit = (unit: UnitType) => {
@@ -1129,14 +1366,19 @@ export default function App() {
       walls.length === 0 &&
       labels.length === 0 &&
       openings.length === 0 &&
-      dimensions.length === 0
+      dimensions.length === 0 &&
+      areaMeasurements.length === 0
     ) {
       return;
     }
-    commitHistory([], [], [], []);
+    commitHistory([], [], [], [], []);
     clearAllSelections();
-    showNotice('Cleared traced walls, openings, dimensions, and labels');
+    showNotice('Cleared traced walls, openings, dimensions, areas, and labels');
   };
+
+  const handleChangeNorthAngle = useCallback((deg: number) => {
+    setNorthAngleDeg(normalizeNorthAngle(deg));
+  }, []);
 
   const buildExportSvgMarkup = (includeUnderlay: boolean) =>
     buildDrawingSvg({
@@ -1145,11 +1387,13 @@ export default function App() {
       walls,
       openings,
       dimensions,
+      areaMeasurements,
       labels,
       calibration,
       layers,
       underlayDataUrl,
       includeUnderlay,
+      northAngleDeg,
     });
 
   const handleExportSvg = (includeUnderlay: boolean) => {
@@ -1237,12 +1481,13 @@ export default function App() {
   const selectedLabel = labels.find((l) => l.id === selectedLabelId) ?? null;
   const selectedDimension =
     dimensions.find((d) => d.id === selectedDimensionId) ?? null;
+  const selectedArea =
+    areaMeasurements.find((a) => a.id === selectedAreaId) ?? null;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-50 text-slate-900 overflow-hidden">
       <TopBar
         onUploadImage={handleUploadImage}
-        onLoadSample={handleLoadSample}
         onAutoTrace={handleAutoTrace}
         onAutoLabel={() => runAutoLabelRooms(walls, calibration)}
         onClearAll={handleClearAll}
@@ -1254,12 +1499,7 @@ export default function App() {
       <main className="flex-1 flex min-h-0 overflow-hidden">
         <ToolRail
           activeTool={activeTool}
-          onSelectTool={(tool) => {
-            setActiveTool(tool);
-            if (tool !== 'select' && tool !== 'multi-select') {
-              setActiveWallPoint(null);
-            }
-          }}
+          onSelectTool={handleSelectTool}
           canUndo={past.length > 0}
           canRedo={future.length > 0}
           onUndo={handleUndo}
@@ -1280,15 +1520,18 @@ export default function App() {
             walls={walls}
             openings={openings}
             dimensions={dimensions}
+            areaMeasurements={areaMeasurements}
             labels={labels}
             detectedRooms={detectedRooms}
             hoveredRoomId={hoveredRoomId}
             onHoverRoom={setHoveredRoomId}
             calibration={calibration}
             layers={layers}
+            onUpdateLayers={(patch) => setLayers((prev) => ({ ...prev, ...patch }))}
             activeTool={activeTool}
             wallLineWeights={wallLineWeights}
             defaultDoorVariant={defaultDoorVariant}
+            openingDefaults={openingDefaults}
             zoom={zoom}
             pan={pan}
             onChangeZoom={setZoom}
@@ -1297,27 +1540,34 @@ export default function App() {
             selectedOpeningIds={selectedOpeningIds}
             selectedLabelId={selectedLabelId}
             selectedDimensionId={selectedDimensionId}
+            selectedAreaId={selectedAreaId}
             activeWallPoint={activeWallPoint}
             onSelectGroup={handleSelectGroup}
             onToggleSelectWall={handleToggleSelectWall}
             onToggleSelectOpening={handleToggleSelectOpening}
             onSelectLabel={setSelectedLabelId}
             onSelectDimension={setSelectedDimensionId}
+            onSelectArea={setSelectedAreaId}
             onSetActiveWallPoint={setActiveWallPoint}
             onAddWall={handleAddWall}
             onAddOpening={handleAddOpening}
             onAddDimension={handleAddDimension}
+            onAddAreaMeasurement={handleAddAreaMeasurement}
             onMoveOpening={handleMoveOpening}
             onMoveWallEndpoint={handleMoveWallEndpoint}
             onMoveWallGroup={handleMoveWallGroup}
             onMoveDimensionEndpoint={handleMoveDimensionEndpoint}
             onMoveDimensionBody={handleMoveDimensionBody}
+            onMoveAreaVertex={handleMoveAreaVertex}
+            onMoveAreaBody={handleMoveAreaBody}
             onMoveLabel={handleMoveLabel}
             onAddManualLabel={handleAddManualLabel}
             onUpdateLabelText={handleUpdateLabelText}
             onCompleteCalibrationSpan={(pointA, pointB) =>
               setPendingCalibrationSpan({ pointA, pointB })
             }
+            northAngleDeg={northAngleDeg}
+            onChangeNorthAngle={handleChangeNorthAngle}
             fitNonce={fitNonce}
           />
 
@@ -1339,8 +1589,6 @@ export default function App() {
             setCalibration((c) => ({ ...c, locked: !c.locked }))
           }
           onStartCalibrate={() => setActiveTool('calibrate')}
-          onQuickCalibrateSample={handleQuickCalibrateSample}
-          isSamplePlan={isSamplePlan}
           labelMode={labelMode}
           onChangeLabelMode={handleChangeLabelMode}
           onAutoLabelRooms={() => runAutoLabelRooms(walls, calibration)}
@@ -1369,7 +1617,9 @@ export default function App() {
           onDeleteOpening={handleDeleteOpening}
           activeTool={activeTool}
           defaultDoorVariant={defaultDoorVariant}
-          onChangeDefaultDoorVariant={setDefaultDoorVariant}
+          onChangeDefaultDoorVariant={handleChangeDefaultDoorVariant}
+          openingDefaults={openingDefaults}
+          onUpdateOpeningDefaults={handleUpdateOpeningDefaults}
           selectedLabel={selectedLabel}
           onUpdateLabel={handleUpdateLabel}
           onDeleteLabel={handleDeleteLabel}
@@ -1380,11 +1630,19 @@ export default function App() {
           onCalibrateFromDimension={(dim) =>
             setPendingCalibrationSpan({ pointA: dim.start, pointB: dim.end })
           }
+          detectedRooms={detectedRooms}
+          selectedArea={selectedArea}
+          areaMeasurementsCount={areaMeasurements.length}
+          onUpdateAreaMeasurement={handleUpdateAreaMeasurement}
+          onDeleteAreaMeasurement={handleDeleteAreaMeasurement}
           roomScheduleRows={roomScheduleRows}
+          scheduleSummary={scheduleSummary}
           totalRoomAreaSqM={totalRoomAreaSqM}
           hoveredRoomId={hoveredRoomId}
           onHoverRoom={setHoveredRoomId}
           onSelectRoomRow={handleSelectRoomRow}
+          northAngleDeg={northAngleDeg}
+          onChangeNorthAngle={handleChangeNorthAngle}
         />
       </main>
 
@@ -1415,6 +1673,8 @@ export default function App() {
           onClose={() => setExportOpen(false)}
         />
       )}
+
+      <ButtonTooltipLayer />
     </div>
   );
 }

@@ -4,33 +4,48 @@ import {
   alignWallToAxis,
   buildRoomScheduleRows,
   clampPointInsidePolygon,
+  computeAreaMeasurementMetrics,
   computeCalibration,
+  computeCarpetPolygon,
   computeDimensionMetrics,
+  computeMiteredWallPolygons,
   computeOpeningGeometry,
+  computePlanCenter,
+  computeScheduleSummary,
   computeWallGroupSnapDelta,
+  computeWallOutwardNormal,
   containLabelBoxInPolygon,
   deleteSelectionGroup,
   detectClosedRooms,
   extractSvgTextHints,
   findWallForOpeningPlacement,
   formatDimension,
+  getWallCompassDirection,
+  moveAreaMeasurement,
   moveManualDimension,
   moveWallGroup,
   pickCloserWallEndpoint,
   pixelsToMeters,
   pointInPolygon,
+  positionAreaVertex,
   positionDimensionEndpoint,
   positionWallPoint,
+  rescaleAreaMeasurementsForCalibration,
   rescaleDimensionsForCalibration,
   rescaleGeometryForCalibration,
   resizeWallToLength,
   resolveRoomNameFromDrawing,
   selectItemsInMarqueeBox,
   snapPoint,
+  snapWeldPoint,
   splitWallAtMidpoint,
+  vectorToCompassDirection,
+  weldMovedWallGroup,
+  weldWallEndpoint,
 } from './geometry';
-import { buildPdfFromJpeg } from './exportDrawing';
+import { buildDrawingSvg, buildPdfFromJpeg } from './exportDrawing';
 import type {
+  AreaMeasurement,
   CalibrationState,
   ManualDimension,
   PlanLabel,
@@ -202,8 +217,11 @@ test('detectClosedRooms, resolveRoomNameFromDrawing, and buildRoomScheduleRows p
   const kitchenRow = rows.find((r) => r.label === 'Kitchen');
   assert.ok(loungeRow);
   assert.ok(kitchenRow);
-  assert.equal(loungeRow.areaFormatted, '36.0 m²');
-  assert.equal(loungeRow.dimensionsFormatted, '6.00 × 6.00 m');
+  // Left room centerline is 6.00 x 6.00 m, bounded by three 0.24 m outer walls and one 0.11 m inner wall:
+  // inner width = 6.00 - 0.12 - 0.055 = 5.825 m, inner height = 6.00 - 0.12 - 0.12 = 5.76 m => 33.552 m²
+  assert.equal(loungeRow.areaFormatted, '33.6 m²');
+  assert.equal(loungeRow.dimensionsFormatted, '5.83 × 5.76 m');
+  assert.ok(Math.abs(loungeRow.room.centerlineAreaMetersSq - 36.0) < 1e-6);
 });
 
 test('alignWallToAxis and splitWallAtMidpoint adjust walls cleanly', () => {
@@ -440,6 +458,379 @@ test('rescaleDimensionsForCalibration, moveManualDimension, and positionDimensio
   assert.deepEqual(adjusted[0].end, { x: 480, y: 200 });
 });
 
+test('snapPoint respects master snapEnabled toggle and snapWeldPoint / weldWallEndpoint weld close corners', () => {
+  const walls: WallSegment[] = [
+    { id: 'w1', start: { x: 100, y: 100 }, end: { x: 400, y: 100 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'w2', start: { x: 408, y: 106 }, end: { x: 408, y: 350 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
 
+  // Master snapEnabled=false disables all snapping
+  const noSnap = snapPoint(
+    { x: 103, y: 104 },
+    walls,
+    {
+      snapEnabled: false,
+      snapToEndpoints: true,
+      autoWeldCorners: true,
+      snapToGrid: true,
+      orthoLock: true,
+      gridSizePx: 20,
+      endpointTolerancePx: 15,
+      anchorPoint: { x: 0, y: 0 },
+    }
+  );
+  assert.equal(noSnap.snapType, 'none');
+  assert.deepEqual(noSnap.point, { x: 103, y: 104 });
+
+  // snapWeldPoint detects nearby endpoint within tolerance
+  const weld = snapWeldPoint({ x: 408, y: 106 }, walls, 12, 'w2');
+  assert.equal(weld.welded, true);
+  assert.deepEqual(weld.point, { x: 400, y: 100 });
+
+  // weldWallEndpoint updates moved endpoint to exact junction coordinates
+  const weldedWalls = weldWallEndpoint(walls, 'w2', 'start', 12);
+  assert.deepEqual(weldedWalls[1].start, { x: 400, y: 100 });
+  assert.deepEqual(weldedWalls[1].end, { x: 408, y: 350 });
+
+  // weldMovedWallGroup welds group endpoint landing near stationary wall endpoint
+  const groupWalls: WallSegment[] = [
+    { id: 'base', start: { x: 100, y: 100 }, end: { x: 400, y: 100 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'moved', start: { x: 404, y: 103 }, end: { x: 404, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+  const weldedGroup = weldMovedWallGroup(groupWalls, ['moved'], 10);
+  assert.deepEqual(weldedGroup[1].start, { x: 400, y: 100 });
+});
+
+test('computeMiteredWallPolygons produces flush mitered 90-deg and angled corners with acute miter clamping', () => {
+  // 90-degree L-corner with 0.24 m outer walls at 100 px/m => 24 px thick (half = 12 px)
+  const lWalls: WallSegment[] = [
+    { id: 'h', start: { x: 100, y: 100 }, end: { x: 300, y: 100 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'v', start: { x: 300, y: 100 }, end: { x: 300, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+  const mitered = computeMiteredWallPolygons(lWalls, {
+    pxPerMeter: 100,
+    showWallThickness: true,
+  });
+  assert.equal(mitered.length, 2);
+  const hPoly = mitered[0].polygon;
+  const vPoly = mitered[1].polygon;
+  assert.equal(hPoly.length, 4);
+  assert.equal(vPoly.length, 4);
+
+  // Horizontal wall end-left (inner corner) should be (288, 112), end-right (outer corner) should be (312, 88)
+  assert.ok(Math.abs(hPoly[1].x - 288) < 1e-4 && Math.abs(hPoly[1].y - 112) < 1e-4);
+  assert.ok(Math.abs(hPoly[2].x - 312) < 1e-4 && Math.abs(hPoly[2].y - 88) < 1e-4);
+
+  // Vertical wall start-left (inner corner) should be (288, 112), start-right (outer corner) should be (312, 88)
+  assert.ok(Math.abs(vPoly[0].x - 288) < 1e-4 && Math.abs(vPoly[0].y - 112) < 1e-4);
+  assert.ok(Math.abs(vPoly[3].x - 312) < 1e-4 && Math.abs(vPoly[3].y - 88) < 1e-4);
+
+  // Outer core polygon should also exist and share mitered inner-core corners
+  assert.ok(mitered[0].corePolygon && mitered[0].corePolygon.length === 4);
+  assert.ok(mitered[1].corePolygon && mitered[1].corePolygon.length === 4);
+
+  // 135-degree obtuse / 45-degree angled corner: walls share exact mitered outer & inner points
+  const angledWalls: WallSegment[] = [
+    { id: 's1', start: { x: 100, y: 200 }, end: { x: 300, y: 200 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 's2', start: { x: 300, y: 200 }, end: { x: 400, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+  const angledMitered = computeMiteredWallPolygons(angledWalls, {
+    pxPerMeter: 100,
+    showWallThickness: true,
+  });
+  const s1EndLeft = angledMitered[0].polygon[1];
+  const s1EndRight = angledMitered[0].polygon[2];
+  const s2StartLeft = angledMitered[1].polygon[0];
+  const s2StartRight = angledMitered[1].polygon[3];
+  assert.ok(Math.hypot(s1EndLeft.x - s2StartLeft.x, s1EndLeft.y - s2StartLeft.y) < 1e-4);
+  assert.ok(Math.hypot(s1EndRight.x - s2StartRight.x, s1EndRight.y - s2StartRight.y) < 1e-4);
+
+  // Very acute 6-degree corner should be clamped by miterLimit rather than spiking to infinity
+  const acuteWalls: WallSegment[] = [
+    { id: 'a1', start: { x: 100, y: 100 }, end: { x: 300, y: 100 }, kind: 'inner', thicknessMeters: 0.20, showDimension: true },
+    { id: 'a2', start: { x: 100, y: 100 }, end: { x: 300, y: 120 }, kind: 'inner', thicknessMeters: 0.20, showDimension: true },
+  ];
+  const acuteMitered = computeMiteredWallPolygons(acuteWalls, {
+    pxPerMeter: 100,
+    showWallThickness: true,
+    miterLimit: 3.0,
+  });
+  for (const pt of acuteMitered[0].polygon) {
+    assert.ok(Math.hypot(pt.x - 100, pt.y - 100) <= 250);
+  }
+  // Specifically at vertex (100, 100), clamped corners cannot exceed halfThick(10)*miterLimit(3) = 30px
+  assert.ok(Math.hypot(acuteMitered[0].polygon[0].x - 100, acuteMitered[0].polygon[0].y - 100) <= 30.001);
+  assert.ok(Math.hypot(acuteMitered[0].polygon[3].x - 100, acuteMitered[0].polygon[3].y - 100) <= 30.001);
+});
+
+test('detectClosedRooms computes inner-wall-to-inner-wall carpet area minus wall thickness', () => {
+  // 4.00 m x 3.00 m centerline rectangle with 0.24 m outer walls at 100 px/m
+  // Inner carpet dimensions: (4.00 - 0.24) x (3.00 - 0.24) = 3.76 m x 2.76 m = 10.3776 m²
+  const walls: WallSegment[] = [
+    { id: 't', start: { x: 0, y: 0 }, end: { x: 400, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'r', start: { x: 400, y: 0 }, end: { x: 400, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'b', start: { x: 400, y: 300 }, end: { x: 0, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'l', start: { x: 0, y: 300 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+
+  const rooms = detectClosedRooms(walls, 100);
+  assert.equal(rooms.length, 1);
+  assert.ok(Math.abs(rooms[0].centerlineAreaMetersSq - 12.0) < 1e-6);
+  assert.ok(Math.abs(rooms[0].areaMetersSq - 3.76 * 2.76) < 1e-4);
+  assert.ok(Math.abs(rooms[0].widthMeters - 3.76) < 1e-4);
+  assert.ok(Math.abs(rooms[0].heightMeters - 2.76) < 1e-4);
+
+  // Direct computeCarpetPolygon check on winding-agnostic poly
+  const inset = computeCarpetPolygon(rooms[0].polygon, walls, 100);
+  assert.equal(inset.length, 4);
+});
+
+test('computeAreaMeasurementMetrics, buildRoomScheduleRows overrides, standalone entries, and area helpers work accurately', () => {
+  const pxPerMeter = 100;
+  const walls: WallSegment[] = [
+    { id: 't', start: { x: 0, y: 0 }, end: { x: 400, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'r', start: { x: 400, y: 0 }, end: { x: 400, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'b', start: { x: 400, y: 300 }, end: { x: 0, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'l', start: { x: 0, y: 300 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+  const rooms = detectClosedRooms(walls, pxPerMeter);
+
+  const areaMeasures: AreaMeasurement[] = [
+    {
+      id: 'area-override',
+      label: 'Net Living Carpet',
+      targetRoomId: rooms[0].id,
+      points: [
+        { x: 12, y: 12 },
+        { x: 312, y: 12 },
+        { x: 312, y: 212 },
+        { x: 12, y: 212 },
+      ], // 3.00 m x 2.00 m = 6.00 m²
+    },
+    {
+      id: 'area-standalone',
+      label: 'Balcony',
+      targetRoomId: null,
+      points: [
+        { x: 500, y: 0 },
+        { x: 650, y: 0 },
+        { x: 650, y: 200 },
+        { x: 500, y: 200 },
+      ], // 1.50 m x 2.00 m = 3.00 m²
+    },
+  ];
+
+  const m = computeAreaMeasurementMetrics(areaMeasures[0].points, pxPerMeter, 'm', true);
+  assert.ok(Math.abs(m.areaMetersSq - 6.0) < 1e-6);
+  assert.equal(m.areaFormatted, '6.0 m²');
+  assert.equal(m.dimensionsFormatted, '3.00 × 2.00 m');
+  assert.ok(Math.abs(m.perimeterMeters - 10.0) < 1e-6);
+
+  const rows = buildRoomScheduleRows(rooms, [], 'm', [], areaMeasures, pxPerMeter);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].label, 'Net Living Carpet');
+  assert.equal(rows[0].areaFormatted, '6.0 m²');
+  assert.equal(rows[0].isMeasuredOverride, true);
+  assert.equal(rows[1].label, 'Balcony');
+  assert.equal(rows[1].areaFormatted, '3.0 m²');
+  assert.equal(rows[1].isStandaloneArea, true);
+
+  // Move, vertex edit, and calibration rescaling
+  const moved = moveAreaMeasurement(areaMeasures, 'area-standalone', 50, 20);
+  assert.deepEqual(moved[1].points[0], { x: 550, y: 20 });
+  const vertexEdited = positionAreaVertex(moved, 'area-standalone', 1, { x: 750, y: 20 });
+  assert.deepEqual(vertexEdited[1].points[1], { x: 750, y: 20 });
+  const rescaled = rescaleAreaMeasurementsForCalibration(areaMeasures, 100, 200);
+  const rescaledM = computeAreaMeasurementMetrics(rescaled[0].points, 200, 'm', true);
+  assert.ok(Math.abs(rescaledM.areaMetersSq - 6.0) < 1e-6);
+
+  // Extra snap points allow snapping to inner wall miter corners
+  const snapExtra = snapPoint(
+    { x: 14, y: 15 },
+    walls,
+    {
+      snapEnabled: true,
+      snapToEndpoints: true,
+      snapToGrid: false,
+      orthoLock: false,
+      gridSizePx: 20,
+      endpointTolerancePx: 12,
+      extraSnapPoints: [{ x: 12, y: 12 }],
+    }
+  );
+  assert.equal(snapExtra.snapType, 'endpoint');
+  assert.deepEqual(snapExtra.point, { x: 12, y: 12 });
+});
+
+test('vectorToCompassDirection and getWallCompassDirection resolve all 8 compass directions', () => {
+  assert.equal(vectorToCompassDirection(0, -1), 'N');
+  assert.equal(vectorToCompassDirection(1, -1), 'NE');
+  assert.equal(vectorToCompassDirection(1, 0), 'E');
+  assert.equal(vectorToCompassDirection(1, 1), 'SE');
+  assert.equal(vectorToCompassDirection(0, 1), 'S');
+  assert.equal(vectorToCompassDirection(-1, 1), 'SW');
+  assert.equal(vectorToCompassDirection(-1, 0), 'W');
+  assert.equal(vectorToCompassDirection(-1, -1), 'NW');
+
+  // Rectangular room + diagonal wall check
+  const walls: WallSegment[] = [
+    { id: 'n', start: { x: 0, y: 0 }, end: { x: 400, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'e', start: { x: 400, y: 0 }, end: { x: 400, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 's', start: { x: 400, y: 300 }, end: { x: 0, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'w', start: { x: 0, y: 300 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+  const rooms = detectClosedRooms(walls, 100);
+  const center = computePlanCenter(walls);
+  assert.equal(getWallCompassDirection(walls[0], rooms, center), 'N');
+  assert.equal(getWallCompassDirection(walls[1], rooms, center), 'E');
+  assert.equal(getWallCompassDirection(walls[2], rooms, center), 'S');
+  assert.equal(getWallCompassDirection(walls[3], rooms, center), 'W');
+
+  const outN = computeWallOutwardNormal(walls[0], rooms, center);
+  assert.ok(outN.y < -0.9);
+});
+
+test('computeScheduleSummary and buildRoomScheduleRows compute outer/inner wall areas, opening counts/areas, and directions', () => {
+  const pxPerMeter = 100;
+  // 6.00 m x 4.00 m outer shell (0.24 m thick) split into 2 rooms by a 4.00 m inner partition (0.11 m thick)
+  const walls: WallSegment[] = [
+    { id: 'top', start: { x: 0, y: 0 }, end: { x: 600, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'right', start: { x: 600, y: 0 }, end: { x: 600, y: 400 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'bottom', start: { x: 600, y: 400 }, end: { x: 0, y: 400 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'left', start: { x: 0, y: 400 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'part', start: { x: 300, y: 0 }, end: { x: 300, y: 400 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+  ];
+  const openings: WallOpening[] = [
+    { id: 'win1', wallId: 'top', t: 0.25, kind: 'window', widthMeters: 1.5, heightMeters: 1.2, swingSide: 1 }, // 1.80 m² facing N in left room
+    { id: 'win2', wallId: 'right', t: 0.5, kind: 'window', widthMeters: 1.0, heightMeters: 1.4, swingSide: 1 }, // 1.40 m² facing E in right room
+    { id: 'door1', wallId: 'part', t: 0.5, kind: 'door', widthMeters: 0.9, heightMeters: 2.1, swingSide: 1 }, // 1.89 m² shared door
+    { id: 'door2', wallId: 'bottom', t: 0.25, kind: 'door', widthMeters: 1.0, heightMeters: 2.1, swingSide: 1 }, // 2.10 m² in right room (x=450)
+  ];
+
+  const rooms = detectClosedRooms(walls, pxPerMeter);
+  const summary = computeScheduleSummary(walls, openings, rooms, pxPerMeter);
+
+  assert.equal(summary.outerWallCount, 4);
+  assert.equal(summary.innerWallCount, 1);
+  // Mitered outer shell footprint: (6*4 - 5.76*3.76) -> wait: centerline perimeter = 20m, outer footprint = 6.24*4.24 - 5.76*3.76 = 26.4576 - 21.6576 = 4.80 m²
+  assert.ok(Math.abs(summary.outerWallAreaSqM - 4.8) < 1e-4);
+  // Inner wall area: 4.00 m * 0.11 m = 0.44 m²
+  assert.ok(Math.abs(summary.innerWallAreaSqM - 0.44) < 1e-4);
+  assert.deepEqual(summary.outerWallDirections, ['N', 'E', 'S', 'W']);
+
+  assert.equal(summary.windowCount, 2);
+  assert.ok(Math.abs(summary.windowAreaSqM - 3.2) < 1e-6);
+  assert.deepEqual(summary.windowDirections, ['N', 'E']);
+
+  assert.equal(summary.doorCount, 2);
+  assert.ok(Math.abs(summary.doorAreaSqM - 3.99) < 1e-6);
+
+  const rows = buildRoomScheduleRows(rooms, [], 'm', [], [], pxPerMeter, walls, openings);
+  assert.equal(rows.length, 2);
+  // Left room should have win1 (N) and door1, and outer wall directions N, S, W
+  const leftRoom = rows.find((r) => r.room.centroid.x < 300)!;
+  const rightRoom = rows.find((r) => r.room.centroid.x > 300)!;
+  assert.deepEqual(leftRoom.outerWallDirections, ['N', 'S', 'W']);
+  assert.equal(leftRoom.windowSummary?.count, 1);
+  assert.deepEqual(leftRoom.windowSummary?.directions, ['N']);
+  assert.equal(leftRoom.doorSummary?.count, 1);
+
+  assert.deepEqual(rightRoom.outerWallDirections, ['N', 'E', 'S']);
+  assert.equal(rightRoom.windowSummary?.count, 1);
+  assert.deepEqual(rightRoom.windowSummary?.directions, ['E']);
+  assert.equal(rightRoom.doorSummary?.count, 2);
+
+  // Separated direction-wise totals & breakdown
+  assert.equal(summary.outerWallDirectionCounts.N, 1);
+  assert.equal(summary.outerWallDirectionCounts.E, 1);
+  assert.equal(summary.outerWallDirectionCounts.S, 1);
+  assert.equal(summary.outerWallDirectionCounts.W, 1);
+  assert.equal(summary.windowDirectionCounts.N, 1);
+  assert.equal(summary.windowDirectionCounts.E, 1);
+  assert.ok(Math.abs(summary.windowDirectionAreas.N - 1.8) < 1e-6);
+  assert.ok(Math.abs(summary.windowDirectionAreas.E - 1.4) < 1e-6);
+  const northEntry = summary.directionBreakdown.find((d) => d.direction === 'N');
+  const southEntry = summary.directionBreakdown.find((d) => d.direction === 'S');
+  assert.ok(northEntry);
+  assert.ok(southEntry);
+  assert.equal(northEntry.windowCount, 1);
+  assert.ok(Math.abs(northEntry.windowAreaSqM - 1.8) < 1e-6);
+  assert.equal(southEntry.windowCount, 0);
+  assert.equal(southEntry.windowAreaSqM, 0);
+
+  // Room-wise outer wall & window area breakdowns split shared top/bottom walls between left & right rooms
+  assert.ok((leftRoom.outerWallAreaByDir?.N ?? 0) > 0.6);
+  assert.ok((rightRoom.outerWallAreaByDir?.N ?? 0) > 0.6);
+  const sumRoomOuterArea =
+    (leftRoom.outerWallAreaSqM ?? 0) + (rightRoom.outerWallAreaSqM ?? 0);
+  assert.ok(Math.abs(sumRoomOuterArea - summary.outerWallAreaSqM) < 0.05);
+  assert.ok(Math.abs((leftRoom.windowSummary?.areaByDir?.N ?? 0) - 1.8) < 1e-6);
+  assert.ok(Math.abs((rightRoom.windowSummary?.areaByDir?.E ?? 0) - 1.4) < 1e-6);
+  assert.ok((leftRoom.innerWallAreaSqM ?? 0) > 0.4);
+});
+
+test('manual northAngleDeg rotates compass directions across vectors, schedule breakdown, room rows, and SVG export', () => {
+  // With northAngleDeg = 90° (sheet right is North), top (0, -1) becomes West ('W'), right (1, 0) becomes North ('N')
+  assert.equal(vectorToCompassDirection(0, -1, 90), 'W');
+  assert.equal(vectorToCompassDirection(1, 0, 90), 'N');
+  assert.equal(vectorToCompassDirection(0, 1, 90), 'E');
+  assert.equal(vectorToCompassDirection(-1, 0, 90), 'S');
+  assert.equal(vectorToCompassDirection(1, -1, 45), 'N');
+
+  const pxPerMeter = 100;
+  const walls: WallSegment[] = [
+    { id: 'top', start: { x: 0, y: 0 }, end: { x: 400, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'right', start: { x: 400, y: 0 }, end: { x: 400, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'bottom', start: { x: 400, y: 300 }, end: { x: 0, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'left', start: { x: 0, y: 300 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+  const openings: WallOpening[] = [
+    { id: 'win-top', wallId: 'top', t: 0.5, kind: 'window', widthMeters: 1.5, heightMeters: 1.2, swingSide: 1 },
+  ];
+  const rooms = detectClosedRooms(walls, pxPerMeter);
+  const center = computePlanCenter(walls);
+
+  // Rotating North by 90° makes top wall face West and window face West
+  assert.equal(getWallCompassDirection(walls[0], rooms, center, 90), 'W');
+  const summary90 = computeScheduleSummary(walls, openings, rooms, pxPerMeter, 90);
+  assert.deepEqual(summary90.windowDirections, ['W']);
+  assert.ok(Math.abs(summary90.windowDirectionAreas.W - 1.8) < 1e-6);
+  assert.equal(summary90.windowDirectionAreas.N, 0);
+
+  const rows90 = buildRoomScheduleRows(rooms, [], 'm', [], [], pxPerMeter, walls, openings, 90);
+  assert.deepEqual(rows90[0].windowSummary?.directions, ['W']);
+  assert.ok(Math.abs((rows90[0].windowSummary?.areaByDir?.W ?? 0) - 1.8) < 1e-6);
+
+  const svg = buildDrawingSvg({
+    width: 800,
+    height: 600,
+    walls,
+    openings,
+    labels: [],
+    calibration: { isCalibrated: true, pxPerMeter, unit: 'm', locked: true },
+    layers: {
+      showUnderlay: false,
+      underlayOpacity: 0.4,
+      showGrid: false,
+      showOuterWalls: true,
+      showInnerWalls: true,
+      showOpenings: true,
+      showDimensions: true,
+      showRoomLabels: true,
+      showManualLabels: true,
+      showWallThickness: true,
+      snapEnabled: true,
+      snapToGrid: false,
+      snapToEndpoints: true,
+      autoWeldCorners: true,
+      orthoLock: true,
+    },
+    includeUnderlay: false,
+    northAngleDeg: 90,
+  });
+  assert.ok(svg.includes('rotate(90.0)'));
+  assert.ok(svg.includes('90°'));
+  assert.ok(svg.includes('W·W'));
+});
 
 

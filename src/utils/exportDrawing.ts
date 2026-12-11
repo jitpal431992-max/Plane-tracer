@@ -1,4 +1,5 @@
 import type {
+  AreaMeasurement,
   CalibrationState,
   LayerSettings,
   ManualDimension,
@@ -7,14 +8,21 @@ import type {
   WallSegment,
 } from '../types/floorplan';
 import {
+  computeAreaMeasurementMetrics,
+  computeMiteredWallPolygons,
   computeOpeningGeometry,
+  computePlanCenter,
+  computeWallOutwardNormal,
   containLabelBoxInPolygon,
   detectClosedRooms,
   distance,
   formatDimension,
+  getWallCompassDirection,
   metersToPixels,
   midpoint,
+  normalizeNorthAngle,
   pointInPolygon,
+  vectorToCompassDirection,
 } from './geometry';
 
 function escapeXml(str: string): string {
@@ -31,11 +39,13 @@ export function buildDrawingSvg(params: {
   walls: WallSegment[];
   openings?: WallOpening[];
   dimensions?: ManualDimension[];
+  areaMeasurements?: AreaMeasurement[];
   labels: PlanLabel[];
   calibration: CalibrationState;
   layers: LayerSettings;
   underlayDataUrl?: string | null;
   includeUnderlay: boolean;
+  northAngleDeg?: number;
 }): string {
   const {
     width,
@@ -43,11 +53,13 @@ export function buildDrawingSvg(params: {
     walls,
     openings = [],
     dimensions = [],
+    areaMeasurements = [],
     labels,
     calibration,
     layers,
     underlayDataUrl,
     includeUnderlay,
+    northAngleDeg = 0,
   } = params;
 
   const parts: string[] = [];
@@ -62,20 +74,63 @@ export function buildDrawingSvg(params: {
     );
   }
 
-  // Render outer walls then inner partitions
+  // Render mitered inner partitions then outer walls + outer wall inner cores
   const visibleWalls = walls.filter((w) =>
     w.kind === 'outer' ? layers.showOuterWalls : layers.showInnerWalls
   );
+  const miteredWalls = computeMiteredWallPolygons(visibleWalls, {
+    pxPerMeter: calibration.pxPerMeter,
+    showWallThickness: layers.showWallThickness,
+    minOuterPx: 6,
+    minInnerPx: 2.5,
+    includeOuterCore: true,
+  });
 
-  for (const wall of visibleWalls) {
-    const pxWidth = layers.showWallThickness
-      ? Math.max(wall.kind === 'outer' ? 6 : 2.5, metersToPixels(wall.thicknessMeters, calibration.pxPerMeter))
-      : wall.kind === 'outer'
-      ? 6
-      : 2.5;
-    const strokeColor = wall.kind === 'outer' ? '#0F172A' : '#475569';
+  const toSvgPts = (pts: Array<{ x: number; y: number }>) =>
+    pts.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(' ');
+
+  for (const geom of miteredWalls) {
+    if (geom.kind !== 'inner' || geom.polygon.length < 3) continue;
+    parts.push(`<polygon points="${toSvgPts(geom.polygon)}" fill="#475569" />`);
+  }
+  for (const geom of miteredWalls) {
+    if (geom.kind !== 'outer' || geom.polygon.length < 3) continue;
+    parts.push(`<polygon points="${toSvgPts(geom.polygon)}" fill="#0F172A" />`);
+  }
+  for (const geom of miteredWalls) {
+    if (
+      geom.kind !== 'outer' ||
+      geom.thicknessPx < 6 ||
+      !geom.corePolygon ||
+      geom.corePolygon.length < 3
+    ) {
+      continue;
+    }
+    parts.push(`<polygon points="${toSvgPts(geom.corePolygon)}" fill="#E2E8F0" />`);
+  }
+
+  const rooms = detectClosedRooms(walls, calibration.pxPerMeter);
+  const planCenter = computePlanCenter(visibleWalls);
+
+  // Minimalist rotatable North compass rose at top-right of drawing sheet
+  {
+    const cx = width - 38;
+    const cy = 38;
+    const normNorth = normalizeNorthAngle(northAngleDeg);
     parts.push(
-      `<line x1="${wall.start.x.toFixed(2)}" y1="${wall.start.y.toFixed(2)}" x2="${wall.end.x.toFixed(2)}" y2="${wall.end.y.toFixed(2)}" stroke="${strokeColor}" stroke-width="${pxWidth.toFixed(2)}" stroke-linecap="square" />`
+      `<g transform="translate(${cx.toFixed(1)}, ${cy.toFixed(1)})">` +
+        `<circle cx="0" cy="0" r="18" fill="#FFFFFF" fill-opacity="0.94" stroke="#CBD5E1" stroke-width="1" />` +
+        `<g transform="rotate(${normNorth.toFixed(1)})">` +
+          `<polygon points="0,-13 -3.5,0 0,-2 3.5,0" fill="#DC2626" />` +
+          `<polygon points="0,12 -3,0 0,2 3,0" fill="#94A3B8" />` +
+          `<text x="0" y="-5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="7.5" font-weight="700" fill="#0F172A">N</text>` +
+        `</g>` +
+        (Math.round(normNorth) !== 0
+          ? `<text x="0" y="27" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="8" font-weight="600" fill="#0F172A">${Math.round(
+              normNorth
+            )}°</text>`
+          : '') +
+        `</g>`
     );
   }
 
@@ -106,54 +161,68 @@ export function buildDrawingSvg(params: {
           );
         }
       } else {
-        // Window frame + glazing double line
+        // Window frame + glazing double line + exterior direction tag
         const perpX = -geom.uy * (wallPx * 0.42);
         const perpY = geom.ux * (wallPx * 0.42);
+        const outN = computeWallOutwardNormal(wall, rooms, planCenter);
+        const dir = vectorToCompassDirection(outN.x, outN.y, northAngleDeg);
+        const tagOffset = wallPx * 0.5 + 10;
+        const bx = geom.center.x + outN.x * tagOffset;
+        const by = geom.center.y + outN.y * tagOffset;
+        const badge = `W·${dir}`;
+        const bw = Math.max(24, badge.length * 6 + 8);
         parts.push(
           `<line x1="${(geom.p1.x + perpX).toFixed(2)}" y1="${(geom.p1.y + perpY).toFixed(2)}" x2="${(geom.p2.x + perpX).toFixed(2)}" y2="${(geom.p2.y + perpY).toFixed(2)}" stroke="#0284C7" stroke-width="1.5" />`,
           `<line x1="${(geom.p1.x - perpX).toFixed(2)}" y1="${(geom.p1.y - perpY).toFixed(2)}" x2="${(geom.p2.x - perpX).toFixed(2)}" y2="${(geom.p2.y - perpY).toFixed(2)}" stroke="#0284C7" stroke-width="1.5" />`,
-          `<line x1="${geom.p1.x.toFixed(2)}" y1="${geom.p1.y.toFixed(2)}" x2="${geom.p2.x.toFixed(2)}" y2="${geom.p2.y.toFixed(2)}" stroke="#38BDF8" stroke-width="1.25" />`
+          `<line x1="${geom.p1.x.toFixed(2)}" y1="${geom.p1.y.toFixed(2)}" x2="${geom.p2.x.toFixed(2)}" y2="${geom.p2.y.toFixed(2)}" stroke="#38BDF8" stroke-width="1.25" />`,
+          `<g transform="translate(${bx.toFixed(1)}, ${by.toFixed(1)})">` +
+            `<rect x="${(-bw / 2).toFixed(1)}" y="-6.5" width="${bw.toFixed(1)}" height="13" rx="2.5" fill="#F0F9FF" stroke="#0284C7" stroke-width="0.9" />` +
+            `<text x="0" y="3" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9" font-weight="700" fill="#0369A1">${escapeXml(badge)}</text>` +
+            `</g>`
         );
       }
     }
   }
 
-  // Dimension labels
-  if (layers.showDimensions && visibleWalls.length > 0) {
-    let minPxX = Infinity;
-    let maxPxX = -Infinity;
-    let minPxY = Infinity;
-    let maxPxY = -Infinity;
-    for (const w of visibleWalls) {
-      minPxX = Math.min(minPxX, w.start.x, w.end.x);
-      maxPxX = Math.max(maxPxX, w.start.x, w.end.x);
-      minPxY = Math.min(minPxY, w.start.y, w.end.y);
-      maxPxY = Math.max(maxPxY, w.start.y, w.end.y);
-    }
-    const planCenter = {
-      x: (minPxX + maxPxX) / 2,
-      y: (minPxY + maxPxY) / 2,
-    };
-
+  // Dimension labels & outer wall compass directions
+  if (visibleWalls.length > 0) {
     for (const wall of visibleWalls) {
-      if (!wall.showDimension) continue;
       const lenPx = distance(wall.start, wall.end);
-      if (lenPx < 16) continue;
+      const showDimCallout = layers.showDimensions && wall.showDimension && lenPx >= 16;
+      const showOuterDirTag = wall.kind === 'outer' && !showDimCallout && lenPx >= 16;
+      if (!showDimCallout && !showOuterDirTag) continue;
+
       const mid = midpoint(wall.start, wall.end);
       const dx = wall.end.x - wall.start.x;
       const dy = wall.end.y - wall.start.y;
       const angle = Math.atan2(dy, dx);
       let nx = -Math.sin(angle);
       let ny = Math.cos(angle);
+      let outerDir: string | null = null;
       if (wall.kind === 'outer') {
-        const toOutX = mid.x - planCenter.x;
-        const toOutY = mid.y - planCenter.y;
-        if (nx * toOutX + ny * toOutY < 0) {
-          nx = -nx;
-          ny = -ny;
-        }
+        const outN = computeWallOutwardNormal(wall, rooms, planCenter);
+        nx = outN.x;
+        ny = outN.y;
+        outerDir = getWallCompassDirection(wall, rooms, planCenter, northAngleDeg);
       }
-      const offset = wall.kind === 'outer' ? 24 : 15;
+      const hasCenterWindow =
+        wall.kind === 'outer' &&
+        layers.showOpenings &&
+        openings.some(
+          (op) =>
+            op.wallId === wall.id &&
+            op.kind === 'window' &&
+            Math.abs(op.t - 0.5) < 0.22
+        );
+      const wallPx = layers.showWallThickness
+        ? Math.max(wall.kind === 'outer' ? 6 : 2.5, metersToPixels(wall.thicknessMeters, calibration.pxPerMeter))
+        : wall.kind === 'outer'
+        ? 6
+        : 2.5;
+      const baseOuterOffset = hasCenterWindow
+        ? Math.max(36, wallPx * 0.5 + 28)
+        : Math.max(24, wallPx * 0.5 + 14);
+      const offset = wall.kind === 'outer' ? baseOuterOffset : 15;
       const lx = mid.x + nx * offset;
       const ly = mid.y + ny * offset;
       const dimText = formatDimension(
@@ -162,10 +231,20 @@ export function buildDrawingSvg(params: {
         calibration.unit,
         calibration.isCalibrated
       );
-      const labelText = wall.customLabel ? `${wall.customLabel} · ${dimText}` : dimText;
+      const labelText = showDimCallout
+        ? wall.customLabel
+          ? outerDir
+            ? `${wall.customLabel} · ${outerDir} · ${dimText}`
+            : `${wall.customLabel} · ${dimText}`
+          : outerDir
+          ? `${outerDir} · ${dimText}`
+          : dimText
+        : outerDir ?? '';
+      if (!labelText) continue;
+      const boxW = Math.max(24, labelText.length * 6.3 + 12);
       parts.push(
         `<g transform="translate(${lx.toFixed(1)}, ${ly.toFixed(1)})">` +
-          `<rect x="-34" y="-9" width="68" height="18" rx="3" fill="#FFFFFF" fill-opacity="0.92" stroke="#CBD5E1" stroke-width="0.75" />` +
+          `<rect x="${(-boxW / 2).toFixed(1)}" y="-9" width="${boxW.toFixed(1)}" height="18" rx="3" fill="#FFFFFF" fill-opacity="0.92" stroke="#CBD5E1" stroke-width="0.75" />` +
           `<text x="0" y="3.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#0F172A">${escapeXml(labelText)}</text>` +
           `</g>`
       );
@@ -220,8 +299,36 @@ export function buildDrawingSvg(params: {
     }
   }
 
+  // Area measurements (carpet / custom polygon zones)
+  if (areaMeasurements.length > 0) {
+    for (const area of areaMeasurements) {
+      if (area.points.length < 3) continue;
+      const m = computeAreaMeasurementMetrics(
+        area.points,
+        calibration.pxPerMeter,
+        calibration.unit,
+        calibration.isCalibrated
+      );
+      const ptsAttr = area.points
+        .map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`)
+        .join(' ');
+      const badgeTitle = area.label?.trim()
+        ? `${area.label.trim()} · ${m.areaFormatted}`
+        : m.areaFormatted;
+      const badgeW = Math.max(58, badgeTitle.length * 6.5 + 14);
+      parts.push(
+        `<g>` +
+          `<polygon points="${ptsAttr}" fill="#0D9488" fill-opacity="0.12" stroke="#0D9488" stroke-width="1.6" stroke-dasharray="6 4" />` +
+          `<g transform="translate(${m.centroid.x.toFixed(1)}, ${m.centroid.y.toFixed(1)})">` +
+            `<rect x="${(-badgeW / 2).toFixed(1)}" y="-9.5" width="${badgeW.toFixed(1)}" height="19" rx="3.5" fill="#0F766E" />` +
+            `<text x="0" y="3.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10" font-weight="600" fill="#FFFFFF">${escapeXml(badgeTitle)}</text>` +
+          `</g>` +
+        `</g>`
+      );
+    }
+  }
+
   // Room & manual labels (contained within their enclosing rooms)
-  const rooms = detectClosedRooms(walls, calibration.pxPerMeter);
   for (const lbl of labels) {
     if (lbl.source === 'auto' && !layers.showRoomLabels) continue;
     if (lbl.source === 'manual' && !layers.showManualLabels) continue;

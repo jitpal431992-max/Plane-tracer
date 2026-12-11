@@ -1,13 +1,18 @@
 import type {
+  AreaMeasurement,
   CalibrationState,
+  CompassDirection,
   DetectedRoom,
+  DirectionBreakdownEntry,
   DrawingTextHint,
   ManualDimension,
   PlanLabel,
   Point,
   RoomScheduleRow,
+  ScheduleSummaryMetrics,
   SnapResult,
   UnitType,
+  WallKind,
   WallOpening,
   WallSegment,
 } from '../types/floorplan';
@@ -196,21 +201,31 @@ export function snapPoint(
   cursor: Point,
   walls: WallSegment[],
   options: {
+    snapEnabled?: boolean;
     snapToEndpoints: boolean;
+    autoWeldCorners?: boolean;
     snapToGrid: boolean;
     orthoLock: boolean;
     gridSizePx: number;
     endpointTolerancePx: number;
     anchorPoint?: Point | null;
     excludeWallId?: string | null;
+    extraSnapPoints?: Point[];
   }
 ): SnapResult {
+  if (options.snapEnabled === false) {
+    return {
+      point: { ...cursor },
+      snapType: 'none',
+    };
+  }
+
   const candidateWalls = options.excludeWallId
     ? walls.filter((w) => w.id !== options.excludeWallId)
     : walls;
 
-  // 1. Endpoint & Midpoint snap take highest priority
-  if (options.snapToEndpoints) {
+  // 1. Endpoint & Midpoint snap take highest priority (also active when autoWeldCorners is enabled)
+  if (options.snapToEndpoints || options.autoWeldCorners) {
     let bestEndpoint: Point | null = null;
     let bestDist = options.endpointTolerancePx;
     let snappedWallId: string | undefined;
@@ -230,14 +245,28 @@ export function snapPoint(
       }
     }
 
+    if (options.snapToEndpoints && options.extraSnapPoints) {
+      for (const extra of options.extraSnapPoints) {
+        const de = distance(cursor, extra);
+        if (de < bestDist) {
+          bestDist = de;
+          bestEndpoint = { ...extra };
+          snappedWallId = undefined;
+        }
+      }
+    }
+
     if (bestEndpoint) {
       return {
         point: bestEndpoint,
         snapType: 'endpoint',
         snappedWallId,
+        welded: Boolean(options.autoWeldCorners && snappedWallId),
       };
     }
+  }
 
+  if (options.snapToEndpoints) {
     // Midpoint snap
     let bestMid: Point | null = null;
     let bestMidDist = options.endpointTolerancePx * 0.72;
@@ -519,6 +548,131 @@ function suggestRoomName(areaMetersSq: number, widthM: number, heightM: number, 
 }
 
 /**
+ * Insets a closed room centerline polygon inward by half the thickness of each
+ * enclosing wall segment, yielding the inner-wall-to-inner-wall carpet polygon.
+ */
+export function computeCarpetPolygon(
+  poly: Point[],
+  walls: WallSegment[],
+  pxPerMeter: number,
+  matchTolerancePx = 10
+): Point[] {
+  if (poly.length < 3 || pxPerMeter <= 0 || walls.length === 0) {
+    return poly;
+  }
+
+  const rawSigned = polygonSignedArea(poly);
+  if (Math.abs(rawSigned) < 1e-3) return poly;
+  const inwardSign = rawSigned >= 0 ? 1 : -1;
+
+  const n = poly.length;
+  const edges: Array<{
+    a: Point;
+    b: Point;
+    ux: number;
+    uy: number;
+    nx: number;
+    ny: number;
+    halfThickPx: number;
+  }> = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) continue;
+    const ux = dx / len;
+    const uy = dy / len;
+    // Inward unit normal
+    const nx = -uy * inwardSign;
+    const ny = ux * inwardSign;
+
+    const mid = midpoint(a, b);
+    let bestWall: WallSegment | null = null;
+    let bestDist = matchTolerancePx;
+    for (const w of walls) {
+      const wdx = w.end.x - w.start.x;
+      const wdy = w.end.y - w.start.y;
+      const wlen = Math.hypot(wdx, wdy);
+      if (wlen < 1e-6) continue;
+      const dot = Math.abs((ux * wdx + uy * wdy) / wlen);
+      if (dot < 0.85) continue;
+      const proj = closestPointOnSegment(mid, w.start, w.end);
+      if (proj.dist <= bestDist) {
+        bestDist = proj.dist;
+        bestWall = w;
+      }
+    }
+
+    const halfThickPx = bestWall
+      ? metersToPixels(bestWall.thicknessMeters, pxPerMeter) / 2
+      : 0;
+    edges.push({ a, b, ux, uy, nx, ny, halfThickPx });
+  }
+
+  if (edges.length < 3) return poly;
+
+  const insetPoly: Point[] = [];
+  const m = edges.length;
+  for (let i = 0; i < m; i++) {
+    const prev = edges[(i - 1 + m) % m];
+    const curr = edges[i];
+    const v = curr.a;
+
+    const pPrev = {
+      x: v.x + prev.nx * prev.halfThickPx,
+      y: v.y + prev.ny * prev.halfThickPx,
+    };
+    const pCurr = {
+      x: v.x + curr.nx * curr.halfThickPx,
+      y: v.y + curr.ny * curr.halfThickPx,
+    };
+
+    const denom = prev.ux * curr.uy - prev.uy * curr.ux;
+    if (Math.abs(denom) < 1e-4) {
+      const avgHalf = (prev.halfThickPx + curr.halfThickPx) / 2;
+      insetPoly.push({
+        x: v.x + curr.nx * avgHalf,
+        y: v.y + curr.ny * avgHalf,
+      });
+      continue;
+    }
+
+    const dx = pCurr.x - pPrev.x;
+    const dy = pCurr.y - pPrev.y;
+    const t = (dx * curr.uy - dy * curr.ux) / denom;
+    const inter = {
+      x: pPrev.x + t * prev.ux,
+      y: pPrev.y + t * prev.uy,
+    };
+
+    const maxHalf = Math.max(prev.halfThickPx, curr.halfThickPx);
+    const maxDist = maxHalf * 3.5;
+    if (maxDist > 0 && distance(inter, v) > maxDist) {
+      const vx = inter.x - v.x;
+      const vy = inter.y - v.y;
+      const vLen = Math.hypot(vx, vy) || 1;
+      insetPoly.push({
+        x: v.x + (vx / vLen) * maxDist,
+        y: v.y + (vy / vLen) * maxDist,
+      });
+    } else {
+      insetPoly.push(inter);
+    }
+  }
+
+  // Guard against complete collapse when wall thickness exceeds room width
+  const insetSigned = polygonSignedArea(insetPoly);
+  if (insetSigned * rawSigned <= 0 || Math.abs(insetSigned) < 1e-3) {
+    return poly;
+  }
+
+  return insetPoly;
+}
+
+/**
  * Extracts enclosed architectural rooms from wall segments using planar graph face traversal.
  * Automatically splits T-junctions and crossing wall segments so interior partitions subdivide outer walls.
  */
@@ -698,15 +852,28 @@ export function detectClosedRooms(
   const rooms: DetectedRoom[] = [];
   let roomIdx = 1;
   for (const poly of faces) {
-    const areaPx = Math.abs(polygonSignedArea(poly));
-    const areaMetersSq = areaPx / (pxPerMeter * pxPerMeter);
-    if (areaMetersSq < 0.4) continue;
+    const centerlineAreaPx = Math.abs(polygonSignedArea(poly));
+    const centerlineAreaMetersSq = centerlineAreaPx / (pxPerMeter * pxPerMeter);
+    if (centerlineAreaMetersSq < 0.4) continue;
 
+    const carpetPolygon = computeCarpetPolygon(
+      poly,
+      walls,
+      pxPerMeter,
+      Math.max(8, snapTolerancePx)
+    );
+    const hasInset = carpetPolygon !== poly;
+    const carpetAreaPx = hasInset
+      ? Math.abs(polygonSignedArea(carpetPolygon))
+      : centerlineAreaPx;
+    const carpetAreaMetersSq = carpetAreaPx / (pxPerMeter * pxPerMeter);
+
+    const boundsPoly = hasInset ? carpetPolygon : poly;
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
-    for (const p of poly) {
+    for (const p of boundsPoly) {
       minX = Math.min(minX, p.x);
       maxX = Math.max(maxX, p.x);
       minY = Math.min(minY, p.y);
@@ -719,11 +886,13 @@ export function detectClosedRooms(
     rooms.push({
       id: `room-${roomIdx}`,
       polygon: poly,
-      centroid: findInteriorLabelPoint(poly),
-      areaMetersSq,
+      carpetPolygon,
+      centroid: findInteriorLabelPoint(boundsPoly),
+      areaMetersSq: carpetAreaMetersSq,
+      centerlineAreaMetersSq,
       widthMeters,
       heightMeters,
-      suggestedName: suggestRoomName(areaMetersSq, widthMeters, heightMeters, roomIdx),
+      suggestedName: suggestRoomName(carpetAreaMetersSq, widthMeters, heightMeters, roomIdx),
     });
     roomIdx++;
   }
@@ -747,17 +916,493 @@ export function formatRoomDimensionsPair(
   return `${Math.round(w)} × ${Math.round(h)} ${unit}`;
 }
 
+export function computeAreaMeasurementMetrics(
+  points: Point[],
+  pxPerMeter: number,
+  unit: UnitType,
+  isCalibrated = true
+): {
+  areaPx: number;
+  areaMetersSq: number;
+  areaFormatted: string;
+  widthMeters: number;
+  heightMeters: number;
+  dimensionsFormatted: string;
+  perimeterMeters: number;
+  centroid: Point;
+} {
+  if (points.length < 3 || pxPerMeter <= 0) {
+    return {
+      areaPx: 0,
+      areaMetersSq: 0,
+      areaFormatted: formatArea(0, unit),
+      widthMeters: 0,
+      heightMeters: 0,
+      dimensionsFormatted: formatRoomDimensionsPair(0, 0, unit),
+      perimeterMeters: 0,
+      centroid: points[0] ?? { x: 0, y: 0 },
+    };
+  }
+  const areaPx = Math.abs(polygonSignedArea(points));
+  const areaMetersSq = areaPx / (pxPerMeter * pxPerMeter);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let perimPx = 0;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    const next = points[(i + 1) % points.length];
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+    perimPx += distance(p, next);
+  }
+  const widthMeters = (maxX - minX) / pxPerMeter;
+  const heightMeters = (maxY - minY) / pxPerMeter;
+  const rawFormatted = formatArea(areaMetersSq, unit);
+  return {
+    areaPx,
+    areaMetersSq,
+    areaFormatted: isCalibrated ? rawFormatted : `~${rawFormatted}`,
+    widthMeters,
+    heightMeters,
+    dimensionsFormatted: formatRoomDimensionsPair(widthMeters, heightMeters, unit),
+    perimeterMeters: perimPx / pxPerMeter,
+    centroid: polygonCentroid(points),
+  };
+}
+
+export const COMPASS_DIRECTIONS: CompassDirection[] = [
+  'N',
+  'NE',
+  'E',
+  'SE',
+  'S',
+  'SW',
+  'W',
+  'NW',
+];
+
+const COMPASS_ORDER = new Map<CompassDirection, number>(
+  COMPASS_DIRECTIONS.map((dir, idx) => [dir, idx])
+);
+
+function sortCompassDirections(dirs: Iterable<CompassDirection>): CompassDirection[] {
+  return Array.from(new Set(dirs)).sort(
+    (a, b) => (COMPASS_ORDER.get(a) ?? 0) - (COMPASS_ORDER.get(b) ?? 0)
+  );
+}
+
+export function normalizeNorthAngle(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  return ((deg % 360) + 360) % 360;
+}
+
+/**
+ * Maps an outward-facing 2D normal vector (screen coordinates: +x right, -y up)
+ * to one of the 8 cardinal/intercardinal compass directions, adjusted by manual northAngleDeg
+ * (0° = top of sheet is North; positive values rotate North clockwise).
+ */
+export function vectorToCompassDirection(
+  nx: number,
+  ny: number,
+  northAngleDeg = 0
+): CompassDirection {
+  const len = Math.hypot(nx, ny);
+  if (len < 1e-9) return 'N';
+  const vecDeg = ((Math.atan2(nx, -ny) * 180) / Math.PI + 360) % 360;
+  const relDeg = ((vecDeg - normalizeNorthAngle(northAngleDeg)) % 360 + 360) % 360;
+  return COMPASS_DIRECTIONS[Math.round(relDeg / 45) % 8];
+}
+
+export function computePlanCenter(walls: WallSegment[]): Point {
+  if (walls.length === 0) return { x: 0, y: 0 };
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const w of walls) {
+    minX = Math.min(minX, w.start.x, w.end.x);
+    maxX = Math.max(maxX, w.start.x, w.end.x);
+    minY = Math.min(minY, w.start.y, w.end.y);
+    maxY = Math.max(maxY, w.start.y, w.end.y);
+  }
+  return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+}
+
+/**
+ * Computes the unit normal pointing outward from a wall segment.
+ * Uses adjacent closed room polygons when available (pointing away from room interior),
+ * falling back to pointing away from the overall plan center.
+ */
+export function computeWallOutwardNormal(
+  wall: WallSegment,
+  rooms: DetectedRoom[],
+  planCenter: Point
+): Point {
+  const dx = wall.end.x - wall.start.x;
+  const dy = wall.end.y - wall.start.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return { x: 0, y: -1 };
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const n1 = { x: -uy, y: ux };
+  const n2 = { x: uy, y: -ux };
+  const mid = midpoint(wall.start, wall.end);
+
+  if (rooms.length > 0) {
+    const probe = 6;
+    const p1 = { x: mid.x + n1.x * probe, y: mid.y + n1.y * probe };
+    const p2 = { x: mid.x + n2.x * probe, y: mid.y + n2.y * probe };
+    const in1 = rooms.some((r) => pointInPolygon(p1, r.polygon));
+    const in2 = rooms.some((r) => pointInPolygon(p2, r.polygon));
+    if (in1 && !in2) return n2;
+    if (in2 && !in1) return n1;
+  }
+
+  const toOutX = mid.x - planCenter.x;
+  const toOutY = mid.y - planCenter.y;
+  return n1.x * toOutX + n1.y * toOutY >= 0 ? n1 : n2;
+}
+
+export function getWallCompassDirection(
+  wall: WallSegment,
+  rooms: DetectedRoom[],
+  planCenter: Point,
+  northAngleDeg = 0
+): CompassDirection {
+  const n = computeWallOutwardNormal(wall, rooms, planCenter);
+  return vectorToCompassDirection(n.x, n.y, northAngleDeg);
+}
+
+export function computeOpeningAreaSqM(
+  opening: Pick<WallOpening, 'kind' | 'widthMeters' | 'heightMeters'>
+): number {
+  const defaultHeight = opening.kind === 'door' ? 2.1 : 1.2;
+  const h = opening.heightMeters ?? defaultHeight;
+  return Math.max(0, opening.widthMeters * h);
+}
+
+function createEmptyDirectionRecord(): Record<CompassDirection, number> {
+  return {
+    N: 0,
+    NE: 0,
+    E: 0,
+    SE: 0,
+    S: 0,
+    SW: 0,
+    W: 0,
+    NW: 0,
+  };
+}
+
+function computeMiteredWallAreaMap(
+  walls: WallSegment[],
+  pxPerMeter: number
+): Map<string, number> {
+  const areaById = new Map<string, number>();
+  if (walls.length === 0 || pxPerMeter <= 0) return areaById;
+
+  const mitered = computeMiteredWallPolygons(walls, {
+    pxPerMeter,
+    showWallThickness: true,
+    minOuterPx: 0,
+    minInnerPx: 0,
+    includeOuterCore: false,
+    weldEpsilonPx: 1.5,
+  });
+
+  const pxPerSqM = pxPerMeter * pxPerMeter;
+  for (let i = 0; i < walls.length; i++) {
+    const w = walls[i];
+    const geom = mitered[i];
+    const lenPx = distance(w.start, w.end);
+    const fallbackAreaSqM = (lenPx / pxPerMeter) * w.thicknessMeters;
+    const polyAreaSqM =
+      geom && geom.polygon.length >= 3
+        ? Math.abs(polygonSignedArea(geom.polygon)) / pxPerSqM
+        : fallbackAreaSqM;
+    areaById.set(w.id, polyAreaSqM > 1e-6 ? polyAreaSqM : fallbackAreaSqM);
+  }
+  return areaById;
+}
+
+/**
+ * Computes plan-wide Room Schedule envelope & opening totals, separated by compass direction:
+ * - Outer wall and inner wall footprint areas (using mitered non-overlapping polygons)
+ * - Direction-wise outer wall counts & areas (N, NE, E, SE, S, SW, W, NW)
+ * - Direction-wise window counts & areas
+ * - Door count and total area
+ */
+export function computeScheduleSummary(
+  walls: WallSegment[],
+  openings: WallOpening[],
+  rooms: DetectedRoom[],
+  pxPerMeter: number,
+  northAngleDeg = 0
+): ScheduleSummaryMetrics {
+  const outerWallDirectionAreas = createEmptyDirectionRecord();
+  const outerWallDirectionCounts = createEmptyDirectionRecord();
+  const windowDirectionAreas = createEmptyDirectionRecord();
+  const windowDirectionCounts = createEmptyDirectionRecord();
+
+  const planCenter = computePlanCenter(walls);
+  const wallMap = new Map(walls.map((w) => [w.id, w]));
+  const wallAreaById = computeMiteredWallAreaMap(walls, pxPerMeter);
+
+  let outerWallCount = 0;
+  let innerWallCount = 0;
+  let outerWallAreaSqM = 0;
+  let innerWallAreaSqM = 0;
+  const outerDirSet = new Set<CompassDirection>();
+
+  for (const w of walls) {
+    const areaSqM = wallAreaById.get(w.id) ?? 0;
+    if (w.kind === 'outer') {
+      outerWallCount++;
+      outerWallAreaSqM += areaSqM;
+      const dir = getWallCompassDirection(w, rooms, planCenter, northAngleDeg);
+      outerDirSet.add(dir);
+      outerWallDirectionAreas[dir] += areaSqM;
+      outerWallDirectionCounts[dir] += 1;
+    } else {
+      innerWallCount++;
+      innerWallAreaSqM += areaSqM;
+    }
+  }
+
+  let windowCount = 0;
+  let windowAreaSqM = 0;
+  const windowDirSet = new Set<CompassDirection>();
+  let doorCount = 0;
+  let doorAreaSqM = 0;
+
+  for (const op of openings) {
+    const hostWall = wallMap.get(op.wallId);
+    if (!hostWall) continue;
+    const opArea = computeOpeningAreaSqM(op);
+    if (op.kind === 'window') {
+      const dir = getWallCompassDirection(hostWall, rooms, planCenter, northAngleDeg);
+      windowCount++;
+      windowAreaSqM += opArea;
+      windowDirSet.add(dir);
+      windowDirectionCounts[dir] += 1;
+      windowDirectionAreas[dir] += opArea;
+    } else {
+      doorCount++;
+      doorAreaSqM += opArea;
+    }
+  }
+
+  const directionBreakdown: DirectionBreakdownEntry[] = COMPASS_DIRECTIONS.filter(
+    (dir) => outerWallDirectionCounts[dir] > 0 || windowDirectionCounts[dir] > 0
+  ).map((dir) => ({
+    direction: dir,
+    outerWallCount: outerWallDirectionCounts[dir],
+    outerWallAreaSqM: outerWallDirectionAreas[dir],
+    windowCount: windowDirectionCounts[dir],
+    windowAreaSqM: windowDirectionAreas[dir],
+  }));
+
+  return {
+    outerWallCount,
+    innerWallCount,
+    outerWallAreaSqM,
+    innerWallAreaSqM,
+    outerWallDirections: sortCompassDirections(outerDirSet),
+    outerWallDirectionAreas,
+    outerWallDirectionCounts,
+    windowCount,
+    windowAreaSqM,
+    windowDirections: sortCompassDirections(windowDirSet),
+    windowDirectionAreas,
+    windowDirectionCounts,
+    directionBreakdown,
+    doorCount,
+    doorAreaSqM,
+  };
+}
+
+function collectRoomWallAndOpeningMetadata(
+  room: DetectedRoom,
+  rooms: DetectedRoom[],
+  walls: WallSegment[],
+  openings: WallOpening[],
+  planCenter: Point,
+  pxPerMeter: number,
+  northAngleDeg = 0,
+  wallAreaById?: Map<string, number>
+): Pick<
+  RoomScheduleRow,
+  | 'outerWallDirections'
+  | 'outerWallAreaSqM'
+  | 'outerWallAreaByDir'
+  | 'innerWallAreaSqM'
+  | 'windowSummary'
+  | 'doorSummary'
+> {
+  if (walls.length === 0 || room.polygon.length < 3) {
+    return {};
+  }
+
+  const matchedWalls = new Set<WallSegment>();
+  const wallFractionById = new Map<string, number>();
+  const poly = room.polygon;
+
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) continue;
+    const ux = dx / len;
+    const uy = dy / len;
+    const edgeMid = midpoint(a, b);
+
+    for (const w of walls) {
+      const wdx = w.end.x - w.start.x;
+      const wdy = w.end.y - w.start.y;
+      const wlen = Math.hypot(wdx, wdy);
+      if (wlen < 1e-6) continue;
+      const dot = Math.abs((ux * wdx + uy * wdy) / wlen);
+      if (dot < 0.85) continue;
+      const projMid = closestPointOnSegment(edgeMid, w.start, w.end);
+      const wallMidProj = closestPointOnSegment(midpoint(w.start, w.end), a, b);
+      if (projMid.dist <= 10 || wallMidProj.dist <= 10) {
+        matchedWalls.add(w);
+        const wLenSq = wdx * wdx + wdy * wdy;
+        const ta = ((a.x - w.start.x) * wdx + (a.y - w.start.y) * wdy) / wLenSq;
+        const tb = ((b.x - w.start.x) * wdx + (b.y - w.start.y) * wdy) / wLenSq;
+        const tMin = Math.max(0, Math.min(ta, tb));
+        const tMax = Math.min(1, Math.max(ta, tb));
+        const overlapFrac = Math.max(0, tMax - tMin);
+        const effectiveFrac =
+          overlapFrac > 1e-4 ? overlapFrac : Math.min(1, len / wlen);
+        const prev = wallFractionById.get(w.id) ?? 0;
+        wallFractionById.set(w.id, Math.min(1, prev + effectiveFrac));
+      }
+    }
+  }
+
+  const outerDirSet = new Set<CompassDirection>();
+  const outerWallAreaByDir: Partial<Record<CompassDirection, number>> = {};
+  let outerWallAreaSqM = 0;
+  let innerWallAreaSqM = 0;
+
+  for (const w of matchedWalls) {
+    const fullArea =
+      wallAreaById?.get(w.id) ??
+      (pxPerMeter > 0
+        ? (distance(w.start, w.end) / pxPerMeter) * w.thicknessMeters
+        : 0);
+    const frac = wallFractionById.get(w.id) ?? 1;
+    const attributedArea = fullArea * frac;
+
+    if (w.kind === 'outer') {
+      const dir = getWallCompassDirection(w, rooms, planCenter, northAngleDeg);
+      outerDirSet.add(dir);
+      outerWallAreaSqM += attributedArea;
+      outerWallAreaByDir[dir] = (outerWallAreaByDir[dir] ?? 0) + attributedArea;
+    } else {
+      innerWallAreaSqM += attributedArea;
+    }
+  }
+
+  let winCount = 0;
+  let winArea = 0;
+  const winDirSet = new Set<CompassDirection>();
+  const winCountByDir: Partial<Record<CompassDirection, number>> = {};
+  const winAreaByDir: Partial<Record<CompassDirection, number>> = {};
+  let doorCount = 0;
+  let doorArea = 0;
+
+  if (openings.length > 0 && matchedWalls.size > 0) {
+    const matchedWallMap = new Map(Array.from(matchedWalls).map((w) => [w.id, w]));
+    for (const op of openings) {
+      const host = matchedWallMap.get(op.wallId);
+      if (!host) continue;
+      const opCenter = {
+        x: host.start.x + (host.end.x - host.start.x) * op.t,
+        y: host.start.y + (host.end.y - host.start.y) * op.t,
+      };
+      // Confirm opening sits along this room's boundary edges (important when a long wall spans 2 rooms)
+      let onRoomEdge = false;
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        if (closestPointOnSegment(opCenter, a, b).dist <= 10) {
+          onRoomEdge = true;
+          break;
+        }
+      }
+      if (!onRoomEdge) continue;
+
+      const opArea = computeOpeningAreaSqM(op);
+      if (op.kind === 'window') {
+        const dir = getWallCompassDirection(host, rooms, planCenter, northAngleDeg);
+        winCount++;
+        winArea += opArea;
+        winDirSet.add(dir);
+        winCountByDir[dir] = (winCountByDir[dir] ?? 0) + 1;
+        winAreaByDir[dir] = (winAreaByDir[dir] ?? 0) + opArea;
+      } else {
+        doorCount++;
+        doorArea += opArea;
+      }
+    }
+  }
+
+  return {
+    outerWallDirections:
+      outerDirSet.size > 0 ? sortCompassDirections(outerDirSet) : undefined,
+    outerWallAreaSqM: outerDirSet.size > 0 ? outerWallAreaSqM : undefined,
+    outerWallAreaByDir: outerDirSet.size > 0 ? outerWallAreaByDir : undefined,
+    innerWallAreaSqM: innerWallAreaSqM > 1e-6 ? innerWallAreaSqM : undefined,
+    windowSummary:
+      winCount > 0
+        ? {
+            count: winCount,
+            areaMetersSq: winArea,
+            directions: sortCompassDirections(winDirSet),
+            countByDir: winCountByDir,
+            areaByDir: winAreaByDir,
+          }
+        : undefined,
+    doorSummary:
+      doorCount > 0
+        ? {
+            count: doorCount,
+            areaMetersSq: doorArea,
+          }
+        : undefined,
+  };
+}
+
 /**
  * Matches detected closed rooms with any manual or auto labels placed inside them,
- * returning formatted room-wise schedule rows with label, dimensions, and area.
+ * applies any manual AreaMeasurement overrides linked to a room, and appends any
+ * standalone AreaMeasurements so the Room Schedule stays synced.
  */
 export function buildRoomScheduleRows(
   rooms: DetectedRoom[],
   labels: PlanLabel[],
   unit: UnitType,
-  drawingHints: DrawingTextHint[] = []
+  drawingHints: DrawingTextHint[] = [],
+  areaMeasurements: AreaMeasurement[] = [],
+  pxPerMeter = 100,
+  walls: WallSegment[] = [],
+  openings: WallOpening[] = [],
+  northAngleDeg = 0
 ): RoomScheduleRow[] {
-  return rooms.map((room) => {
+  const roomIdSet = new Set(rooms.map((r) => r.id));
+  const planCenter = computePlanCenter(walls);
+  const wallAreaById = computeMiteredWallAreaMap(walls, pxPerMeter);
+
+  const rows: RoomScheduleRow[] = rooms.map((room) => {
     const insideManual = labels.find(
       (l) => l.source === 'manual' && pointInPolygon(l.position, room.polygon)
     );
@@ -765,12 +1410,42 @@ export function buildRoomScheduleRows(
       (l) => l.source === 'auto' && pointInPolygon(l.position, room.polygon)
     );
     const matched = insideManual ?? insideAuto;
-    const resolvedLabel =
+    const baseLabel =
       matched?.text ?? resolveRoomNameFromDrawing(room, drawingHints, []);
+
+    const meta = collectRoomWallAndOpeningMetadata(
+      room,
+      rooms,
+      walls,
+      openings,
+      planCenter,
+      pxPerMeter,
+      northAngleDeg,
+      wallAreaById
+    );
+
+    const override = areaMeasurements.find(
+      (m) => m.targetRoomId === room.id && m.points.length >= 3
+    );
+
+    if (override) {
+      const m = computeAreaMeasurementMetrics(override.points, pxPerMeter, unit, true);
+      return {
+        room,
+        label: override.label?.trim() || baseLabel,
+        matchedLabelId: matched?.id,
+        dimensionsFormatted: m.dimensionsFormatted,
+        areaFormatted: formatArea(m.areaMetersSq, unit),
+        areaMetersSq: m.areaMetersSq,
+        isMeasuredOverride: true,
+        areaMeasurementId: override.id,
+        ...meta,
+      };
+    }
 
     return {
       room,
-      label: resolvedLabel,
+      label: baseLabel,
       matchedLabelId: matched?.id,
       dimensionsFormatted: formatRoomDimensionsPair(
         room.widthMeters,
@@ -778,8 +1453,47 @@ export function buildRoomScheduleRows(
         unit
       ),
       areaFormatted: formatArea(room.areaMetersSq, unit),
+      areaMetersSq: room.areaMetersSq,
+      ...meta,
     };
   });
+
+  let standaloneIdx = 1;
+  for (const am of areaMeasurements) {
+    if (am.points.length < 3) continue;
+    const isLinkedToExistingRoom = Boolean(am.targetRoomId && roomIdSet.has(am.targetRoomId));
+    if (isLinkedToExistingRoom) continue;
+
+    const m = computeAreaMeasurementMetrics(am.points, pxPerMeter, unit, true);
+    const fallbackName = `Measured Area ${standaloneIdx}`;
+    const label = am.label?.trim() || fallbackName;
+    standaloneIdx++;
+
+    const syntheticRoom: DetectedRoom = {
+      id: am.id,
+      polygon: am.points,
+      carpetPolygon: am.points,
+      centroid: m.centroid,
+      areaMetersSq: m.areaMetersSq,
+      centerlineAreaMetersSq: m.areaMetersSq,
+      widthMeters: m.widthMeters,
+      heightMeters: m.heightMeters,
+      suggestedName: label,
+    };
+
+    rows.push({
+      room: syntheticRoom,
+      label,
+      dimensionsFormatted: m.dimensionsFormatted,
+      areaFormatted: formatArea(m.areaMetersSq, unit),
+      areaMetersSq: m.areaMetersSq,
+      isMeasuredOverride: true,
+      areaMeasurementId: am.id,
+      isStandaloneArea: true,
+    });
+  }
+
+  return rows;
 }
 
 /**
@@ -1516,5 +2230,457 @@ export function positionDimensionEndpoint(
   );
 }
 
+/**
+ * Finds the closest existing wall endpoint within weldTolerancePx for snap-welding.
+ */
+export function snapWeldPoint(
+  point: Point,
+  walls: WallSegment[],
+  weldTolerancePx: number,
+  excludeWallId?: string | null
+): {
+  point: Point;
+  welded: boolean;
+  targetWallId?: string;
+  targetEndpoint?: 'start' | 'end';
+} {
+  if (weldTolerancePx <= 0 || walls.length === 0) {
+    return { point: { ...point }, welded: false };
+  }
 
+  let bestDist = weldTolerancePx;
+  let bestPt: Point | null = null;
+  let targetWallId: string | undefined;
+  let targetEndpoint: 'start' | 'end' | undefined;
 
+  for (const wall of walls) {
+    if (excludeWallId && wall.id === excludeWallId) continue;
+    const ds = distance(point, wall.start);
+    if (ds <= bestDist) {
+      bestDist = ds;
+      bestPt = { ...wall.start };
+      targetWallId = wall.id;
+      targetEndpoint = 'start';
+    }
+    const de = distance(point, wall.end);
+    if (de <= bestDist) {
+      bestDist = de;
+      bestPt = { ...wall.end };
+      targetWallId = wall.id;
+      targetEndpoint = 'end';
+    }
+  }
+
+  if (bestPt) {
+    return {
+      point: bestPt,
+      welded: true,
+      targetWallId,
+      targetEndpoint,
+    };
+  }
+  return { point: { ...point }, welded: false };
+}
+
+/**
+ * Snap-welds a specific wall's endpoint onto the nearest neighbor wall endpoint within
+ * weldTolerancePx so meeting walls share identical junction coordinates.
+ */
+export function weldWallEndpoint(
+  walls: WallSegment[],
+  wallId: string,
+  endpoint: 'start' | 'end',
+  weldTolerancePx: number
+): WallSegment[] {
+  const targetWall = walls.find((w) => w.id === wallId);
+  if (!targetWall || weldTolerancePx <= 0) return walls;
+
+  const movingPt = targetWall[endpoint];
+  const oppositePt = endpoint === 'start' ? targetWall.end : targetWall.start;
+  const weld = snapWeldPoint(movingPt, walls, weldTolerancePx, wallId);
+  if (!weld.welded) return walls;
+
+  // Prevent collapsing the wall segment onto itself
+  if (distance(weld.point, oppositePt) < 2) return walls;
+
+  return walls.map((w) =>
+    w.id === wallId
+      ? {
+          ...w,
+          [endpoint]: { x: weld.point.x, y: weld.point.y },
+        }
+      : w
+  );
+}
+
+/**
+ * Snap-welds endpoints of a moved wall group onto nearby stationary wall endpoints
+ * within weldTolerancePx so group moves leave clean watertight corners.
+ */
+export function weldMovedWallGroup(
+  walls: WallSegment[],
+  movedWallIds: ReadonlySet<string> | string[],
+  weldTolerancePx: number
+): WallSegment[] {
+  const movedSet =
+    movedWallIds instanceof Set ? movedWallIds : new Set(movedWallIds);
+  if (movedSet.size === 0 || weldTolerancePx <= 0) return walls;
+
+  const stationaryWalls = walls.filter((w) => !movedSet.has(w.id));
+  if (stationaryWalls.length === 0) return walls;
+
+  return walls.map((w) => {
+    if (!movedSet.has(w.id)) return w;
+    const startWeld = snapWeldPoint(w.start, stationaryWalls, weldTolerancePx);
+    const endWeld = snapWeldPoint(w.end, stationaryWalls, weldTolerancePx);
+    if (!startWeld.welded && !endWeld.welded) return w;
+    const nextStart = startWeld.welded ? startWeld.point : w.start;
+    const nextEnd = endWeld.welded ? endWeld.point : w.end;
+    if (distance(nextStart, nextEnd) < 2) return w;
+    return {
+      ...w,
+      start: nextStart,
+      end: nextEnd,
+    };
+  });
+}
+
+export interface MiteredWallGeometry {
+  wallId: string;
+  kind: WallKind;
+  thicknessPx: number;
+  polygon: Point[];
+  corePolygon?: Point[];
+}
+
+function intersectInfiniteLines(
+  p1: Point,
+  d1: Point,
+  p2: Point,
+  d2: Point
+): Point | null {
+  const denom = d1.x * d2.y - d1.y * d2.x;
+  if (Math.abs(denom) < 1e-4) return null;
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const t = (dx * d2.y - dy * d2.x) / denom;
+  return {
+    x: p1.x + t * d1.x,
+    y: p1.y + t * d1.y,
+  };
+}
+
+interface JunctionRay {
+  wallIndex: number;
+  endpoint: 'start' | 'end';
+  angle: number;
+  dir: Point;
+  nPlus: Point;
+  nMinus: Point;
+  halfThick: number;
+}
+
+function computeCornerJoinPoint(
+  vertex: Point,
+  ownOffsetOrigin: Point,
+  ownDir: Point,
+  ownHalfThick: number,
+  otherOffsetOrigin: Point,
+  otherDir: Point,
+  otherHalfThick: number,
+  miterLimit: number
+): Point {
+  const inter = intersectInfiniteLines(
+    ownOffsetOrigin,
+    ownDir,
+    otherOffsetOrigin,
+    otherDir
+  );
+  if (!inter) {
+    return ownOffsetOrigin;
+  }
+
+  const maxHalf = Math.max(ownHalfThick, otherHalfThick);
+  const maxDist = Math.max(1, maxHalf * miterLimit);
+  const distFromVertex = distance(inter, vertex);
+  if (distFromVertex <= maxDist) {
+    return inter;
+  }
+
+  // Clamp/bevel extreme acute miters symmetrically along the vertex->inter vector
+  const vx = inter.x - vertex.x;
+  const vy = inter.y - vertex.y;
+  const vLen = Math.hypot(vx, vy);
+  if (vLen < 1e-6) return ownOffsetOrigin;
+  return {
+    x: vertex.x + (vx / vLen) * maxDist,
+    y: vertex.y + (vy / vLen) * maxDist,
+  };
+}
+
+function solveMiterPolygonsForHalfThickness(
+  walls: WallSegment[],
+  halfThicknesses: number[],
+  weldEpsilonPx: number,
+  miterLimit: number
+): Point[][] {
+  const clusters: Array<{
+    center: Point;
+    rays: JunctionRay[];
+  }> = [];
+
+  const wallUnitDirs: Array<{ ux: number; uy: number; len: number }> = walls.map(
+    (w) => {
+      const dx = w.end.x - w.start.x;
+      const dy = w.end.y - w.start.y;
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-6) return { ux: 1, uy: 0, len: 0 };
+      return { ux: dx / len, uy: dy / len, len };
+    }
+  );
+
+  // Build endpoint clusters per wall kind so same-kind meeting corners miter seamlessly
+  const addEndpointRay = (
+    wallIndex: number,
+    endpoint: 'start' | 'end',
+    pt: Point,
+    dir: Point
+  ) => {
+    const kind = walls[wallIndex].kind;
+    let cluster = clusters.find(
+      (c) =>
+        walls[c.rays[0].wallIndex].kind === kind &&
+        distance(c.center, pt) <= weldEpsilonPx
+    );
+    if (!cluster) {
+      cluster = { center: { ...pt }, rays: [] };
+      clusters.push(cluster);
+    }
+    const nPlus = { x: -dir.y, y: dir.x };
+    const nMinus = { x: dir.y, y: -dir.x };
+    cluster.rays.push({
+      wallIndex,
+      endpoint,
+      angle: Math.atan2(dir.y, dir.x),
+      dir,
+      nPlus,
+      nMinus,
+      halfThick: halfThicknesses[wallIndex],
+    });
+  };
+
+  for (let i = 0; i < walls.length; i++) {
+    const u = wallUnitDirs[i];
+    if (u.len < 1e-6 || halfThicknesses[i] <= 0) continue;
+    addEndpointRay(i, 'start', walls[i].start, { x: u.ux, y: u.uy });
+    addEndpointRay(i, 'end', walls[i].end, { x: -u.ux, y: -u.uy });
+  }
+
+  // Default butt rectangles for every wall
+  const polygons: Point[][] = walls.map((w, i) => {
+    const u = wallUnitDirs[i];
+    const h = halfThicknesses[i];
+    if (u.len < 1e-6 || h <= 0) return [];
+    const nL = { x: -u.uy, y: u.ux };
+    const nR = { x: u.uy, y: -u.ux };
+    return [
+      { x: w.start.x + nL.x * h, y: w.start.y + nL.y * h }, // 0: startLeft
+      { x: w.end.x + nL.x * h, y: w.end.y + nL.y * h }, // 1: endLeft
+      { x: w.end.x + nR.x * h, y: w.end.y + nR.y * h }, // 2: endRight
+      { x: w.start.x + nR.x * h, y: w.start.y + nR.y * h }, // 3: startRight
+    ];
+  });
+
+  // Solve miter intersections at every multi-ray corner junction
+  for (const cluster of clusters) {
+    if (cluster.rays.length < 2) continue;
+    cluster.rays.sort((a, b) => a.angle - b.angle);
+    const m = cluster.rays.length;
+    const v = cluster.center;
+
+    for (let idx = 0; idx < m; idx++) {
+      const ray = cluster.rays[idx];
+      const nextRay = cluster.rays[(idx + 1) % m];
+      const prevRay = cluster.rays[(idx - 1 + m) % m];
+      const poly = polygons[ray.wallIndex];
+      if (poly.length !== 4) continue;
+
+      const ownPlusOrigin = {
+        x: v.x + ray.nPlus.x * ray.halfThick,
+        y: v.y + ray.nPlus.y * ray.halfThick,
+      };
+      const ownMinusOrigin = {
+        x: v.x + ray.nMinus.x * ray.halfThick,
+        y: v.y + ray.nMinus.y * ray.halfThick,
+      };
+
+      const nextMinusOrigin = {
+        x: v.x + nextRay.nMinus.x * nextRay.halfThick,
+        y: v.y + nextRay.nMinus.y * nextRay.halfThick,
+      };
+      const prevPlusOrigin = {
+        x: v.x + prevRay.nPlus.x * prevRay.halfThick,
+        y: v.y + prevRay.nPlus.y * prevRay.halfThick,
+      };
+
+      const plusJoin = computeCornerJoinPoint(
+        v,
+        ownPlusOrigin,
+        ray.dir,
+        ray.halfThick,
+        nextMinusOrigin,
+        nextRay.dir,
+        nextRay.halfThick,
+        miterLimit
+      );
+      const minusJoin = computeCornerJoinPoint(
+        v,
+        ownMinusOrigin,
+        ray.dir,
+        ray.halfThick,
+        prevPlusOrigin,
+        prevRay.dir,
+        prevRay.halfThick,
+        miterLimit
+      );
+
+      if (ray.endpoint === 'start') {
+        // For start ray (dir = +u): nPlus is Left, nMinus is Right
+        poly[0] = plusJoin;
+        poly[3] = minusJoin;
+      } else {
+        // For end ray (dir = -u): nPlus is Right, nMinus is Left
+        poly[2] = plusJoin;
+        poly[1] = minusJoin;
+      }
+    }
+  }
+
+  return polygons;
+}
+
+/**
+ * Computes automatically mitered CAD wall polygons (and inner core polygons for outer walls)
+ * for all connected corners so wall intersections render cleanly without notches or overlaps.
+ */
+export function computeMiteredWallPolygons(
+  walls: WallSegment[],
+  options: {
+    pxPerMeter: number;
+    showWallThickness: boolean;
+    minOuterPx?: number;
+    minInnerPx?: number;
+    coreWidthRatio?: number;
+    minCorePx?: number;
+    includeOuterCore?: boolean;
+    weldEpsilonPx?: number;
+    miterLimit?: number;
+  }
+): MiteredWallGeometry[] {
+  if (walls.length === 0) return [];
+
+  const minOuterPx = options.minOuterPx ?? 6;
+  const minInnerPx = options.minInnerPx ?? 2.5;
+  const weldEpsilonPx = options.weldEpsilonPx ?? 1.5;
+  const miterLimit = options.miterLimit ?? 3.0;
+  const coreWidthRatio = options.coreWidthRatio ?? 0.28;
+  const minCorePx = options.minCorePx ?? 1.5;
+  const includeOuterCore = options.includeOuterCore ?? true;
+
+  const thicknessPxList = walls.map((w) =>
+    options.showWallThickness
+      ? Math.max(
+          w.kind === 'outer' ? minOuterPx : minInnerPx,
+          metersToPixels(w.thicknessMeters, options.pxPerMeter)
+        )
+      : w.kind === 'outer'
+      ? minOuterPx
+      : minInnerPx
+  );
+
+  const outerPolys = solveMiterPolygonsForHalfThickness(
+    walls,
+    thicknessPxList.map((t) => t / 2),
+    weldEpsilonPx,
+    miterLimit
+  );
+
+  let corePolys: Point[][] | null = null;
+  if (includeOuterCore) {
+    const coreHalfList = walls.map((w, i) =>
+      w.kind === 'outer'
+        ? Math.max(minCorePx, thicknessPxList[i] * coreWidthRatio) / 2
+        : 0
+    );
+    corePolys = solveMiterPolygonsForHalfThickness(
+      walls,
+      coreHalfList,
+      weldEpsilonPx,
+      miterLimit
+    );
+  }
+
+  return walls.map((w, i) => ({
+    wallId: w.id,
+    kind: w.kind,
+    thicknessPx: thicknessPxList[i],
+    polygon: outerPolys[i],
+    corePolygon:
+      corePolys && w.kind === 'outer' && corePolys[i].length >= 3
+        ? corePolys[i]
+        : undefined,
+  }));
+}
+
+export function moveAreaMeasurement(
+  areas: AreaMeasurement[],
+  id: string,
+  dx: number,
+  dy: number
+): AreaMeasurement[] {
+  return areas.map((area) =>
+    area.id === id
+      ? {
+          ...area,
+          points: area.points.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })),
+        }
+      : area
+  );
+}
+
+export function positionAreaVertex(
+  areas: AreaMeasurement[],
+  id: string,
+  vertexIndex: number,
+  targetPoint: Point
+): AreaMeasurement[] {
+  return areas.map((area) =>
+    area.id === id
+      ? {
+          ...area,
+          points: area.points.map((pt, idx) =>
+            idx === vertexIndex ? { x: targetPoint.x, y: targetPoint.y } : pt
+          ),
+        }
+      : area
+  );
+}
+
+export function rescaleAreaMeasurementsForCalibration(
+  areas: AreaMeasurement[],
+  oldPxPerMeter: number,
+  newPxPerMeter: number,
+  anchor: Point = { x: 0, y: 0 }
+): AreaMeasurement[] {
+  if (oldPxPerMeter <= 0 || newPxPerMeter <= 0) return areas;
+  const factor = newPxPerMeter / oldPxPerMeter;
+  if (Math.abs(factor - 1) < 1e-6) return areas;
+
+  return areas.map((area) => ({
+    ...area,
+    points: area.points.map((pt) => ({
+      x: anchor.x + (pt.x - anchor.x) * factor,
+      y: anchor.y + (pt.y - anchor.y) * factor,
+    })),
+  }));
+}

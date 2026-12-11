@@ -42,6 +42,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close export dialog"
+            data-tooltip="Close export options and return to the floor plan"
             className="p-1 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -73,6 +74,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={() => onExportSvg(includeUnderlay)}
+              data-tooltip="Download scalable SVG vector drawing with walls, openings, labels, and compass directions"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
@@ -87,6 +89,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={() => onExportPng(includeUnderlay)}
+              data-tooltip="Download lossless high-resolution PNG image of the current floor plan"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
@@ -101,6 +104,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={() => onExportJpeg(includeUnderlay)}
+              data-tooltip="Download compact JPEG image for fast sharing and previewing"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
@@ -115,6 +119,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <button
               type="button"
               onClick={() => onExportPdf(includeUnderlay)}
+              data-tooltip="Download print-ready A4 PDF sheet with scale summary footer"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">

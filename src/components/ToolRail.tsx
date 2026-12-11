@@ -7,6 +7,7 @@ import {
   Maximize2,
   MousePointer2,
   PenTool,
+  Pentagon,
   Redo2,
   Ruler,
   RulerDimensionLine,
@@ -88,6 +89,13 @@ const TOOLS: Array<{
     shortcut: 'N',
     icon: RulerDimensionLine,
     hint: 'Click or drag between any two points to measure calibrated real-world distance',
+  },
+  {
+    id: 'area',
+    label: 'Measure Area',
+    shortcut: 'A',
+    icon: Pentagon,
+    hint: 'Click polygon corners (snaps to inner walls) to measure carpet area and update Room Schedule',
   },
   {
     id: 'calibrate',
@@ -177,7 +185,8 @@ export const ToolRail: React.FC<ToolRailProps> = ({
                   key={tool.id}
                   type="button"
                   onClick={() => onSelectTool(tool.id)}
-                  title={tool.hint}
+                  data-tooltip={tool.hint}
+                  data-shortcut={tool.shortcut}
                   aria-pressed={isActive}
                   className={`w-full flex items-center justify-between px-2.5 py-2 rounded-md text-left text-sm transition-colors cursor-pointer ${
                     isActive
@@ -302,6 +311,8 @@ export const ToolRail: React.FC<ToolRailProps> = ({
               onClick={onUndo}
               disabled={!canUndo}
               aria-label="Undo last action"
+              data-tooltip="Undo the last drawing or edit step"
+              data-shortcut="Ctrl+Z"
               className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               <Undo2 className="w-3.5 h-3.5" />
@@ -312,6 +323,8 @@ export const ToolRail: React.FC<ToolRailProps> = ({
               onClick={onRedo}
               disabled={!canRedo}
               aria-label="Redo last action"
+              data-tooltip="Redo the previously undone step"
+              data-shortcut="Ctrl+Shift+Z"
               className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
             >
               <Redo2 className="w-3.5 h-3.5" />
@@ -334,6 +347,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
             type="button"
             onClick={onZoomOut}
             aria-label="Zoom out"
+            data-tooltip="Zoom out on the drafting canvas"
             className="flex items-center justify-center py-1.5 text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
           >
             <ZoomOut className="w-3.5 h-3.5" />
@@ -342,6 +356,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
             type="button"
             onClick={onResetView}
             aria-label="Fit view to plan"
+            data-tooltip="Reset zoom and center the drawing sheet inside the viewport"
             className="flex items-center justify-center py-1.5 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" />
@@ -350,6 +365,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
             type="button"
             onClick={onZoomIn}
             aria-label="Zoom in"
+            data-tooltip="Zoom in closer for precise wall and corner alignment"
             className="flex items-center justify-center py-1.5 text-slate-700 bg-slate-50 border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
           >
             <ZoomIn className="w-3.5 h-3.5" />

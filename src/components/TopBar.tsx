@@ -1,9 +1,8 @@
 import React, { useRef } from 'react';
-import { Download, FileImage, FolderOpen, Sparkles, Tag, Trash2 } from 'lucide-react';
+import { Download, FolderOpen, Sparkles, Tag, Trash2 } from 'lucide-react';
 
 interface TopBarProps {
   onUploadImage: (file: File) => void;
-  onLoadSample: () => void;
   onAutoTrace: () => void;
   onAutoLabel: () => void;
   onClearAll: () => void;
@@ -14,7 +13,6 @@ interface TopBarProps {
 
 export const TopBar: React.FC<TopBarProps> = ({
   onUploadImage,
-  onLoadSample,
   onAutoTrace,
   onAutoLabel,
   onClearAll,
@@ -54,6 +52,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
+          data-tooltip="Import a PNG, JPG, WebP, or SVG floor plan image as a tracing underlay"
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <FolderOpen className="w-4 h-4 text-slate-500" />
@@ -62,17 +61,9 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           type="button"
-          onClick={onLoadSample}
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <FileImage className="w-4 h-4 text-slate-500" />
-          <span>Sample Plan</span>
-        </button>
-
-        <button
-          type="button"
           onClick={onAutoTrace}
           disabled={!hasUnderlay}
+          data-tooltip="Automatically detect and trace outer and inner walls from the uploaded floor plan"
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 hover:text-blue-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Sparkles className="w-4 h-4 text-blue-600" />
@@ -83,6 +74,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onAutoLabel}
           disabled={wallCount < 3}
+          data-tooltip="Detect enclosed rooms and automatically generate room name and carpet area labels"
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 hover:text-blue-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Tag className="w-4 h-4 text-slate-500" />
@@ -93,6 +85,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onClearAll}
           disabled={wallCount === 0}
+          data-tooltip="Remove all traced walls, openings, dimensions, area zones, and labels from the canvas"
           className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-red-600 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Trash2 className="w-4 h-4" />
@@ -105,6 +98,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           type="button"
           onClick={onOpenExport}
+          data-tooltip="Export your floor plan drawing as SVG, PNG, JPEG, or PDF"
           className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />

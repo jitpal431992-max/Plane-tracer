@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveWallPoint,
+  AreaMeasurement,
   CalibrationState,
   DetectedRoom,
   DoorVariant,
   LayerSettings,
   ManualDimension,
+  OpeningDefaults,
   OpeningKind,
   PlanLabel,
   Point,
@@ -18,18 +20,25 @@ import type {
 import {
   clampPointInsidePolygon,
   closestPointOnSegment,
+  computeAreaMeasurementMetrics,
+  computeMiteredWallPolygons,
   computeOpeningGeometry,
+  computePlanCenter,
   computeWallGroupSnapDelta,
+  computeWallOutwardNormal,
   containLabelBoxInPolygon,
   distance,
   findWallForOpeningPlacement,
   formatDimension,
+  getWallCompassDirection,
   metersToPixels,
   midpoint,
+  normalizeNorthAngle,
   pickCloserWallEndpoint,
   pointInPolygon,
   selectItemsInMarqueeBox,
   snapPoint,
+  vectorToCompassDirection,
 } from '../utils/geometry';
 
 interface DraftingCanvasProps {
@@ -39,15 +48,18 @@ interface DraftingCanvasProps {
   walls: WallSegment[];
   openings: WallOpening[];
   dimensions: ManualDimension[];
+  areaMeasurements: AreaMeasurement[];
   labels: PlanLabel[];
   detectedRooms: DetectedRoom[];
   hoveredRoomId: string | null;
   onHoverRoom: (roomId: string | null) => void;
   calibration: CalibrationState;
   layers: LayerSettings;
+  onUpdateLayers: (patch: Partial<LayerSettings>) => void;
   activeTool: ToolMode;
   wallLineWeights: WallLineWeights;
   defaultDoorVariant: DoorVariant;
+  openingDefaults: OpeningDefaults;
   zoom: number;
   pan: Point;
   onChangeZoom: (zoom: number) => void;
@@ -56,16 +68,19 @@ interface DraftingCanvasProps {
   selectedOpeningIds: string[];
   selectedLabelId: string | null;
   selectedDimensionId: string | null;
+  selectedAreaId: string | null;
   activeWallPoint: ActiveWallPoint | null;
   onSelectGroup: (wallIds: string[], openingIds: string[]) => void;
   onToggleSelectWall: (id: string) => void;
   onToggleSelectOpening: (id: string) => void;
   onSelectLabel: (id: string | null) => void;
   onSelectDimension: (id: string | null) => void;
+  onSelectArea: (id: string | null) => void;
   onSetActiveWallPoint: (pt: ActiveWallPoint | null) => void;
   onAddWall: (start: Point, end: Point, kind: 'outer' | 'inner') => void;
   onAddOpening: (wallId: string, t: number, kind: OpeningKind) => void;
   onAddDimension: (start: Point, end: Point) => void;
+  onAddAreaMeasurement: (points: Point[]) => void;
   onMoveOpening: (id: string, newT: number, commit: boolean) => void;
   onMoveWallEndpoint: (
     id: string,
@@ -93,10 +108,25 @@ interface DraftingCanvasProps {
     dy: number,
     commit: boolean
   ) => void;
+  onMoveAreaVertex: (
+    id: string,
+    vertexIndex: number,
+    newPoint: Point,
+    commit: boolean
+  ) => void;
+  onMoveAreaBody: (
+    id: string,
+    origPoints: Point[],
+    dx: number,
+    dy: number,
+    commit: boolean
+  ) => void;
   onMoveLabel: (id: string, newPos: Point, commit: boolean) => void;
   onAddManualLabel: (pos: Point, text: string, subtext?: string) => void;
   onUpdateLabelText: (id: string, text: string) => void;
   onCompleteCalibrationSpan: (pointA: Point, pointB: Point) => void;
+  northAngleDeg: number;
+  onChangeNorthAngle: (deg: number) => void;
   fitNonce: number;
 }
 
@@ -107,15 +137,18 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   walls,
   openings,
   dimensions,
+  areaMeasurements,
   labels,
   detectedRooms,
   hoveredRoomId,
   onHoverRoom,
   calibration,
   layers,
+  onUpdateLayers,
   activeTool,
   wallLineWeights,
   defaultDoorVariant,
+  openingDefaults,
   zoom,
   pan,
   onChangeZoom,
@@ -124,25 +157,32 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   selectedOpeningIds,
   selectedLabelId,
   selectedDimensionId,
+  selectedAreaId,
   activeWallPoint,
   onSelectGroup,
   onToggleSelectWall,
   onToggleSelectOpening,
   onSelectLabel,
   onSelectDimension,
+  onSelectArea,
   onSetActiveWallPoint,
   onAddWall,
   onAddOpening,
   onAddDimension,
+  onAddAreaMeasurement,
   onMoveOpening,
   onMoveWallEndpoint,
   onMoveWallGroup,
   onMoveDimensionEndpoint,
   onMoveDimensionBody,
+  onMoveAreaVertex,
+  onMoveAreaBody,
   onMoveLabel,
   onAddManualLabel,
   onUpdateLabelText,
   onCompleteCalibrationSpan,
+  northAngleDeg,
+  onChangeNorthAngle,
   fitNonce,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -152,6 +192,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   const [drawStart, setDrawStart] = useState<Point | null>(null);
   const [dimStart, setDimStart] = useState<Point | null>(null);
   const dimDownPointRef = useRef<Point | null>(null);
+  const [areaPoints, setAreaPoints] = useState<Point[]>([]);
   const [calPointA, setCalPointA] = useState<Point | null>(null);
   const [cursorWorld, setCursorWorld] = useState<Point | null>(null);
   const [snapState, setSnapState] = useState<SnapResult | null>(null);
@@ -181,6 +222,18 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     downWorld: Point;
     moved: boolean;
   } | null>(null);
+  const [draggingAreaVertex, setDraggingAreaVertex] = useState<{
+    areaId: string;
+    vertexIndex: number;
+    downWorld: Point;
+    moved: boolean;
+  } | null>(null);
+  const [draggingAreaBody, setDraggingAreaBody] = useState<{
+    areaId: string;
+    origPoints: Point[];
+    downWorld: Point;
+    moved: boolean;
+  } | null>(null);
   const [draggingWallGroup, setDraggingWallGroup] = useState<{
     origWalls: Array<{ id: string; start: Point; end: Point }>;
     downWorld: Point;
@@ -194,6 +247,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   const [draggingOpeningId, setDraggingOpeningId] = useState<string | null>(null);
   const [draggingLabelId, setDraggingLabelId] = useState<string | null>(null);
   const [draggingLabelRoomId, setDraggingLabelRoomId] = useState<string | null>(null);
+  const [draggingCompass, setDraggingCompass] = useState(false);
+  const [compassHovered, setCompassHovered] = useState(false);
 
   // Inline manual label creation / edit popover
   const [labelPrompt, setLabelPrompt] = useState<{
@@ -209,6 +264,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     setDrawStart(null);
     setDimStart(null);
     dimDownPointRef.current = null;
+    setAreaPoints([]);
     setCalPointA(null);
     setSnapState(null);
     setMarqueeBox(null);
@@ -233,7 +289,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fitNonce, underlayWidth, underlayHeight]);
 
-  // Keyboard shortcuts for Space pan & Esc cancel
+  // Keyboard shortcuts for Space pan, Enter close polygon & Esc cancel
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' && !labelPrompt && document.activeElement?.tagName !== 'INPUT') {
@@ -242,8 +298,18 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         setDrawStart(null);
         setDimStart(null);
         dimDownPointRef.current = null;
+        setAreaPoints([]);
         setCalPointA(null);
         setLabelPrompt(null);
+      } else if (
+        e.key === 'Enter' &&
+        activeTool === 'area' &&
+        areaPoints.length >= 3 &&
+        document.activeElement?.tagName !== 'INPUT'
+      ) {
+        e.preventDefault();
+        onAddAreaMeasurement(areaPoints);
+        setAreaPoints([]);
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
@@ -258,7 +324,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [labelPrompt]);
+  }, [activeTool, areaPoints, labelPrompt, onAddAreaMeasurement]);
 
   const screenToWorld = useCallback(
     (clientX: number, clientY: number): Point => {
@@ -282,25 +348,63 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     [pan, zoom]
   );
 
+  const innerWallSnapPoints = useMemo(() => {
+    const pts: Point[] = [];
+    if (walls.length === 0) return pts;
+    const visibleWalls = walls.filter((w) =>
+      w.kind === 'outer' ? layers.showOuterWalls : layers.showInnerWalls
+    );
+    const mitered = computeMiteredWallPolygons(visibleWalls, {
+      pxPerMeter: calibration.pxPerMeter,
+      showWallThickness: layers.showWallThickness,
+      includeOuterCore: false,
+      weldEpsilonPx: 1.5,
+    });
+    for (const m of mitered) {
+      for (const p of m.polygon) {
+        pts.push(p);
+      }
+    }
+    return pts;
+  }, [calibration.pxPerMeter, layers.showInnerWalls, layers.showOuterWalls, layers.showWallThickness, walls]);
+
   const computeSnappedWorld = useCallback(
     (
       rawWorld: Point,
       anchor: Point | null,
       excludeWallId?: string | null,
-      bypassAxisLock = false
+      bypassAxisLock = false,
+      includeInnerWallCorners = false,
+      extraPts: Point[] = []
     ): SnapResult => {
       const gridPx = Math.max(8, calibration.pxPerMeter * 0.25); // 25cm drafting grid
+      const combinedExtras = includeInnerWallCorners
+        ? [...innerWallSnapPoints, ...extraPts]
+        : extraPts;
       return snapPoint(rawWorld, walls, {
+        snapEnabled: layers.snapEnabled,
         snapToEndpoints: layers.snapToEndpoints,
+        autoWeldCorners: layers.autoWeldCorners,
         snapToGrid: bypassAxisLock ? false : layers.snapToGrid,
         orthoLock: bypassAxisLock ? false : layers.orthoLock,
         gridSizePx: gridPx,
         endpointTolerancePx: 20 / zoom,
         anchorPoint: anchor,
         excludeWallId,
+        extraSnapPoints: combinedExtras.length > 0 ? combinedExtras : undefined,
       });
     },
-    [calibration.pxPerMeter, layers.orthoLock, layers.snapToEndpoints, layers.snapToGrid, walls, zoom]
+    [
+      calibration.pxPerMeter,
+      innerWallSnapPoints,
+      layers.autoWeldCorners,
+      layers.orthoLock,
+      layers.snapEnabled,
+      layers.snapToEndpoints,
+      layers.snapToGrid,
+      walls,
+      zoom,
+    ]
   );
 
   // Main HiDPI Canvas Render
@@ -346,6 +450,77 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     ctx.lineWidth = 1 / zoom;
     ctx.strokeRect(0, 0, underlayWidth, underlayHeight);
 
+    // Interactive rotatable architectural North compass indicator (top-right of sheet)
+    {
+      const cx = underlayWidth - 38;
+      const cy = 38;
+      const r = 18;
+      const normNorth = normalizeNorthAngle(northAngleDeg);
+      const rad = (normNorth * Math.PI) / 180;
+
+      ctx.save();
+      ctx.fillStyle =
+        draggingCompass || compassHovered
+          ? 'rgba(239, 246, 255, 0.98)'
+          : 'rgba(255, 255, 255, 0.94)';
+      ctx.strokeStyle = draggingCompass || compassHovered ? '#2563EB' : '#CBD5E1';
+      ctx.lineWidth = (draggingCompass || compassHovered ? 1.5 : 1) / zoom;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Cardinal tick marks around rim
+      ctx.strokeStyle = '#94A3B8';
+      ctx.lineWidth = 1 / zoom;
+      for (let a = 0; a < 4; a++) {
+        const ang = (a * Math.PI) / 2;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.sin(ang) * (r - 3.5), cy - Math.cos(ang) * (r - 3.5));
+        ctx.lineTo(cx + Math.sin(ang) * (r - 0.5), cy - Math.cos(ang) * (r - 0.5));
+        ctx.stroke();
+      }
+
+      // Rotated needle
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(rad);
+
+      ctx.fillStyle = '#DC2626';
+      ctx.beginPath();
+      ctx.moveTo(0, -13);
+      ctx.lineTo(-3.5, 0);
+      ctx.lineTo(0, -2);
+      ctx.lineTo(3.5, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#94A3B8';
+      ctx.beginPath();
+      ctx.moveTo(0, 12);
+      ctx.lineTo(-3, 0);
+      ctx.lineTo(0, 2);
+      ctx.lineTo(3, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#0F172A';
+      ctx.font = '700 7.5px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('N', 0, -7);
+      ctx.restore();
+
+      if (Math.round(normNorth) !== 0) {
+        ctx.fillStyle = '#0F172A';
+        ctx.font = '600 8px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(`${Math.round(normNorth)}°`, cx, cy + r + 3);
+      }
+      ctx.restore();
+    }
+
     // Floor plan underlay image
     if (layers.showUnderlay && underlayImage) {
       ctx.save();
@@ -385,22 +560,27 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       ctx.stroke();
     }
 
-    // Highlight hovered closed room polygon (synced with Room Schedule table)
+    // Highlight hovered closed room carpet zone (inner wall to inner wall, synced with Room Schedule)
     const hoveredRoom = hoveredRoomId
       ? detectedRooms.find((r) => r.id === hoveredRoomId) ?? null
       : null;
-    if (hoveredRoom && hoveredRoom.polygon.length >= 3) {
+    const hoveredPoly = hoveredRoom
+      ? hoveredRoom.carpetPolygon.length >= 3
+        ? hoveredRoom.carpetPolygon
+        : hoveredRoom.polygon
+      : null;
+    if (hoveredPoly && hoveredPoly.length >= 3) {
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(hoveredRoom.polygon[0].x, hoveredRoom.polygon[0].y);
-      for (let i = 1; i < hoveredRoom.polygon.length; i++) {
-        ctx.lineTo(hoveredRoom.polygon[i].x, hoveredRoom.polygon[i].y);
+      ctx.moveTo(hoveredPoly[0].x, hoveredPoly[0].y);
+      for (let i = 1; i < hoveredPoly.length; i++) {
+        ctx.lineTo(hoveredPoly[i].x, hoveredPoly[i].y);
       }
       ctx.closePath();
-      ctx.fillStyle = 'rgba(37, 99, 235, 0.12)';
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.13)';
       ctx.fill();
-      ctx.strokeStyle = 'rgba(37, 99, 235, 0.75)';
-      ctx.lineWidth = 2.5 / zoom;
+      ctx.strokeStyle = 'rgba(37, 99, 235, 0.78)';
+      ctx.lineWidth = 2 / zoom;
       ctx.stroke();
       ctx.restore();
     }
@@ -421,61 +601,6 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       ctx.restore();
     }
 
-    // Helper to draw a wall segment with crisp architectural CAD style
-    const drawWall = (wall: WallSegment, isSelected: boolean) => {
-      const wallWidthPx = layers.showWallThickness
-        ? Math.max(
-            wall.kind === 'outer' ? 5 / zoom : 2 / zoom,
-            metersToPixels(wall.thicknessMeters, calibration.pxPerMeter)
-          )
-        : wall.kind === 'outer'
-        ? 6 / zoom
-        : 2.5 / zoom;
-
-      ctx.save();
-      ctx.lineCap = 'square';
-      ctx.lineJoin = 'miter';
-
-      if (isSelected) {
-        ctx.strokeStyle = 'rgba(37, 99, 235, 0.28)';
-        ctx.lineWidth = wallWidthPx + 8 / zoom;
-        ctx.beginPath();
-        ctx.moveTo(wall.start.x, wall.start.y);
-        ctx.lineTo(wall.end.x, wall.end.y);
-        ctx.stroke();
-      }
-
-      if (wall.kind === 'outer') {
-        // Outer wall: crisp dark outer casing + architectural dark core
-        ctx.strokeStyle = isSelected ? '#1D4ED8' : '#0F172A';
-        ctx.lineWidth = wallWidthPx;
-        ctx.beginPath();
-        ctx.moveTo(wall.start.x, wall.start.y);
-        ctx.lineTo(wall.end.x, wall.end.y);
-        ctx.stroke();
-
-        // Subtle inner double-line core highlight when zoomed or thick enough
-        if (wallWidthPx * zoom >= 6) {
-          ctx.strokeStyle = isSelected ? '#DBEAFE' : '#E2E8F0';
-          ctx.lineWidth = Math.max(1.5 / zoom, wallWidthPx * 0.28);
-          ctx.beginPath();
-          ctx.moveTo(wall.start.x, wall.start.y);
-          ctx.lineTo(wall.end.x, wall.end.y);
-          ctx.stroke();
-        }
-      } else {
-        // Inner partition wall: clean medium-weight slate line
-        ctx.strokeStyle = isSelected ? '#2563EB' : '#475569';
-        ctx.lineWidth = wallWidthPx;
-        ctx.beginPath();
-        ctx.moveTo(wall.start.x, wall.start.y);
-        ctx.lineTo(wall.end.x, wall.end.y);
-        ctx.stroke();
-      }
-
-      ctx.restore();
-    };
-
     const selectedWallSet = new Set(selectedWallIds);
     const selectedOpeningSet = new Set(selectedOpeningIds);
     const singleSelectedWallId =
@@ -483,16 +608,88 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ? selectedWallIds[0]
         : null;
 
-    // Draw inner walls first, then outer walls on top for clean structural junctions
-    if (layers.showInnerWalls) {
-      for (const w of walls) {
-        if (w.kind === 'inner') drawWall(w, selectedWallSet.has(w.id));
+    // Render walls using automatically mitered polygons for flush architectural CAD corners
+    const visibleWalls = walls.filter((w) =>
+      w.kind === 'outer' ? layers.showOuterWalls : layers.showInnerWalls
+    );
+    const miteredWalls = computeMiteredWallPolygons(visibleWalls, {
+      pxPerMeter: calibration.pxPerMeter,
+      showWallThickness: layers.showWallThickness,
+      minOuterPx: 5 / zoom,
+      minInnerPx: 2 / zoom,
+      minCorePx: 1.5 / zoom,
+      includeOuterCore: true,
+      weldEpsilonPx: 1.5,
+    });
+
+    const tracePoly = (pts: Point[]) => {
+      if (pts.length < 3) return;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        ctx.lineTo(pts[i].x, pts[i].y);
       }
+      ctx.closePath();
+    };
+
+    const drawMiteredWallList = (kind: 'inner' | 'outer') => {
+      // Selection halos beneath walls of this kind
+      for (const geom of miteredWalls) {
+        if (geom.kind !== kind || geom.polygon.length < 3) continue;
+        if (!selectedWallSet.has(geom.wallId)) continue;
+        ctx.save();
+        tracePoly(geom.polygon);
+        ctx.strokeStyle = 'rgba(37, 99, 235, 0.28)';
+        ctx.lineWidth = 8 / zoom;
+        ctx.lineJoin = 'miter';
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Main wall bodies
+      for (const geom of miteredWalls) {
+        if (geom.kind !== kind || geom.polygon.length < 3) continue;
+        const isSelected = selectedWallSet.has(geom.wallId);
+        ctx.save();
+        tracePoly(geom.polygon);
+        ctx.fillStyle =
+          kind === 'outer'
+            ? isSelected
+              ? '#1D4ED8'
+              : '#0F172A'
+            : isSelected
+            ? '#2563EB'
+            : '#475569';
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Continuous mitered inner core channel for outer walls
+      if (kind === 'outer') {
+        for (const geom of miteredWalls) {
+          if (
+            geom.kind !== 'outer' ||
+            geom.thicknessPx * zoom < 6 ||
+            !geom.corePolygon ||
+            geom.corePolygon.length < 3
+          ) {
+            continue;
+          }
+          const isSelected = selectedWallSet.has(geom.wallId);
+          ctx.save();
+          tracePoly(geom.corePolygon);
+          ctx.fillStyle = isSelected ? '#DBEAFE' : '#E2E8F0';
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    };
+
+    if (layers.showInnerWalls) {
+      drawMiteredWallList('inner');
     }
     if (layers.showOuterWalls) {
-      for (const w of walls) {
-        if (w.kind === 'outer') drawWall(w, selectedWallSet.has(w.id));
-      }
+      drawMiteredWallList('outer');
     }
 
     // Draw endpoint drag handles for single selected wall (or armed point)
@@ -669,10 +866,36 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ctx.moveTo(geom.p1.x, geom.p1.y);
         ctx.lineTo(geom.p2.x, geom.p2.y);
         ctx.stroke();
+
+        // Window compass facing badge on exterior side
+        if (!isPreview) {
+          const outN = computeWallOutwardNormal(wall, detectedRooms, planCenter);
+          const dir = vectorToCompassDirection(outN.x, outN.y, northAngleDeg);
+          const tagOffset = wallPx * 0.5 + 10 / zoom;
+          const bx = geom.center.x + outN.x * tagOffset;
+          const by = geom.center.y + outN.y * tagOffset;
+          const badge = `W·${dir}`;
+          ctx.font = `700 ${9.5 / zoom}px "JetBrains Mono", monospace`;
+          const bw = ctx.measureText(badge).width + 8 / zoom;
+          const bh = 13 / zoom;
+          ctx.fillStyle = 'rgba(240, 249, 255, 0.96)';
+          ctx.strokeStyle = isSelected ? '#2563EB' : '#0284C7';
+          ctx.lineWidth = 1 / zoom;
+          ctx.beginPath();
+          ctx.roundRect(bx - bw / 2, by - bh / 2, bw, bh, 2.5 / zoom);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isSelected ? '#1D4ED8' : '#0369A1';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badge, bx, by + 0.5 / zoom);
+        }
       }
 
       ctx.restore();
     };
+
+    const planCenter = computePlanCenter(walls);
 
     if (layers.showOpenings) {
       for (const op of openings) {
@@ -684,10 +907,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     if ((activeTool === 'door' || activeTool === 'window') && cursorWorld) {
       const defWidth =
         activeTool === 'door'
-          ? defaultDoorVariant === 'double'
-            ? 1.5
-            : 0.9
-          : 1.2;
+          ? openingDefaults.doorWidthMeters
+          : openingDefaults.windowWidthMeters;
       const placement = findWallForOpeningPlacement(
         cursorWorld,
         walls,
@@ -711,30 +932,19 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       }
     }
 
-    // Draw automatic dimension callout labels along walls
-    if (layers.showDimensions && walls.length > 0) {
-      let minPxX = Infinity;
-      let maxPxX = -Infinity;
-      let minPxY = Infinity;
-      let maxPxY = -Infinity;
-      for (const w of walls) {
-        minPxX = Math.min(minPxX, w.start.x, w.end.x);
-        maxPxX = Math.max(maxPxX, w.start.x, w.end.x);
-        minPxY = Math.min(minPxY, w.start.y, w.end.y);
-        maxPxY = Math.max(maxPxY, w.start.y, w.end.y);
-      }
-      const planCenter = {
-        x: (minPxX + maxPxX) / 2,
-        y: (minPxY + maxPxY) / 2,
-      };
-
+    // Draw automatic dimension callout labels & outer wall compass directions
+    if (walls.length > 0) {
       for (const wall of walls) {
         if (wall.kind === 'outer' && !layers.showOuterWalls) continue;
         if (wall.kind === 'inner' && !layers.showInnerWalls) continue;
-        if (!wall.showDimension) continue;
 
         const lenPx = distance(wall.start, wall.end);
-        if (lenPx * zoom < 28) continue;
+        const showDimCallout =
+          layers.showDimensions && wall.showDimension && lenPx * zoom >= 28;
+        const showOuterDirTag =
+          wall.kind === 'outer' && !showDimCallout && lenPx * zoom >= 24;
+
+        if (!showDimCallout && !showOuterDirTag) continue;
 
         const mid = midpoint(wall.start, wall.end);
         const dx = wall.end.x - wall.start.x;
@@ -742,18 +952,43 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         const angle = Math.atan2(dy, dx);
         let nx = -Math.sin(angle);
         let ny = Math.cos(angle);
+        let outerDir: string | null = null;
 
-        // Push outer wall dimension labels outward away from plan center
         if (wall.kind === 'outer') {
-          const toOutX = mid.x - planCenter.x;
-          const toOutY = mid.y - planCenter.y;
-          if (nx * toOutX + ny * toOutY < 0) {
-            nx = -nx;
-            ny = -ny;
-          }
+          const outN = computeWallOutwardNormal(wall, detectedRooms, planCenter);
+          nx = outN.x;
+          ny = outN.y;
+          outerDir = getWallCompassDirection(
+            wall,
+            detectedRooms,
+            planCenter,
+            northAngleDeg
+          );
         }
 
-        const offset = (wall.kind === 'outer' ? 24 : 15) / zoom;
+        const hasCenterWindow =
+          wall.kind === 'outer' &&
+          layers.showOpenings &&
+          openings.some(
+            (op) =>
+              op.wallId === wall.id &&
+              op.kind === 'window' &&
+              Math.abs(op.t - 0.5) < 0.22
+          );
+
+        const wallPx = layers.showWallThickness
+          ? Math.max(
+              wall.kind === 'outer' ? 5 / zoom : 2 / zoom,
+              metersToPixels(wall.thicknessMeters, calibration.pxPerMeter)
+            )
+          : wall.kind === 'outer'
+          ? 6 / zoom
+          : 2.5 / zoom;
+
+        const baseOuterOffset = hasCenterWindow
+          ? Math.max(36 / zoom, wallPx * 0.5 + 28 / zoom)
+          : Math.max(24 / zoom, wallPx * 0.5 + 14 / zoom);
+        const offset = wall.kind === 'outer' ? baseOuterOffset : 15 / zoom;
         const lx = mid.x + nx * offset;
         const ly = mid.y + ny * offset;
 
@@ -763,7 +998,17 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           calibration.unit,
           calibration.isCalibrated
         );
-        const fullText = wall.customLabel ? `${wall.customLabel} · ${dimText}` : dimText;
+        const fullText = showDimCallout
+          ? wall.customLabel
+            ? outerDir
+              ? `${wall.customLabel} · ${outerDir} · ${dimText}`
+              : `${wall.customLabel} · ${dimText}`
+            : outerDir
+            ? `${outerDir} · ${dimText}`
+            : dimText
+          : outerDir ?? '';
+
+        if (!fullText) continue;
 
         ctx.save();
         ctx.font = `600 ${11 / zoom}px "JetBrains Mono", monospace`;
@@ -1138,6 +1383,156 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       }
     }
 
+    // Persisted Area Measurements (carpet / custom polygon zones synced with Room Schedule)
+    for (const area of areaMeasurements) {
+      if (area.points.length < 3) continue;
+      const isSelected = area.id === selectedAreaId;
+      const metrics = computeAreaMeasurementMetrics(
+        area.points,
+        calibration.pxPerMeter,
+        calibration.unit,
+        calibration.isCalibrated
+      );
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(area.points[0].x, area.points[0].y);
+      for (let i = 1; i < area.points.length; i++) {
+        ctx.lineTo(area.points[i].x, area.points[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = isSelected
+        ? 'rgba(124, 58, 237, 0.18)'
+        : 'rgba(13, 148, 136, 0.12)';
+      ctx.fill();
+
+      ctx.strokeStyle = isSelected ? '#6D28D9' : '#0D9488';
+      ctx.lineWidth = (isSelected ? 2.2 : 1.6) / zoom;
+      if (!isSelected) {
+        ctx.setLineDash([6 / zoom, 4 / zoom]);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Vertex handles when selected
+      if (isSelected) {
+        for (const pt of area.points) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.strokeStyle = '#6D28D9';
+          ctx.lineWidth = 2 / zoom;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 5 / zoom, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
+      // Centered area badge
+      const badgeTitle = area.label?.trim()
+        ? `${area.label.trim()} · ${metrics.areaFormatted}`
+        : metrics.areaFormatted;
+      ctx.font = `600 ${11 / zoom}px "JetBrains Mono", monospace`;
+      const tw = ctx.measureText(badgeTitle).width + 14 / zoom;
+      const th = 20 / zoom;
+      ctx.fillStyle = isSelected ? '#5B21B6' : '#0F766E';
+      ctx.beginPath();
+      ctx.roundRect(
+        metrics.centroid.x - tw / 2,
+        metrics.centroid.y - th / 2,
+        tw,
+        th,
+        4 / zoom
+      );
+      ctx.fill();
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeTitle, metrics.centroid.x, metrics.centroid.y + 0.5 / zoom);
+      ctx.restore();
+    }
+
+    // Live Measure Area polygon preview
+    if (activeTool === 'area' && areaPoints.length > 0) {
+      const target = snapState ? snapState.point : cursorWorld ?? areaPoints[areaPoints.length - 1];
+      const previewPts = [...areaPoints, target];
+      const canCloseToStart =
+        areaPoints.length >= 3 && distance(target, areaPoints[0]) <= 14 / zoom;
+
+      ctx.save();
+      if (previewPts.length >= 3) {
+        ctx.beginPath();
+        ctx.moveTo(previewPts[0].x, previewPts[0].y);
+        for (let i = 1; i < previewPts.length; i++) {
+          ctx.lineTo(previewPts[i].x, previewPts[i].y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(124, 58, 237, 0.14)';
+        ctx.fill();
+      }
+
+      // Solid traced edges
+      ctx.strokeStyle = '#6D28D9';
+      ctx.lineWidth = 2 / zoom;
+      ctx.beginPath();
+      ctx.moveTo(areaPoints[0].x, areaPoints[0].y);
+      for (let i = 1; i < areaPoints.length; i++) {
+        ctx.lineTo(areaPoints[i].x, areaPoints[i].y);
+      }
+      ctx.lineTo(target.x, target.y);
+      ctx.stroke();
+
+      // Dashed closing edge back to vertex 0
+      if (areaPoints.length >= 2) {
+        ctx.strokeStyle = 'rgba(109, 40, 217, 0.65)';
+        ctx.lineWidth = 1.4 / zoom;
+        ctx.setLineDash([5 / zoom, 4 / zoom]);
+        ctx.beginPath();
+        ctx.moveTo(target.x, target.y);
+        ctx.lineTo(areaPoints[0].x, areaPoints[0].y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Vertex dots (highlight start vertex when closable)
+      areaPoints.forEach((pt, idx) => {
+        const isCloseTarget = idx === 0 && canCloseToStart;
+        ctx.fillStyle = isCloseTarget ? '#10B981' : '#FFFFFF';
+        ctx.strokeStyle = isCloseTarget ? '#047857' : '#6D28D9';
+        ctx.lineWidth = 2 / zoom;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, (isCloseTarget ? 7 : 4.5) / zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+
+      // Live carpet area readout when >= 3 vertices
+      const areaPoly = canCloseToStart ? areaPoints : previewPts;
+      if (areaPoly.length >= 3) {
+        const m = computeAreaMeasurementMetrics(
+          areaPoly,
+          calibration.pxPerMeter,
+          calibration.unit,
+          calibration.isCalibrated
+        );
+        if (m.areaPx > 25) {
+          const badge = `${m.areaFormatted} · ${m.dimensionsFormatted}`;
+          ctx.font = `600 ${11 / zoom}px "JetBrains Mono", monospace`;
+          const tw = ctx.measureText(badge).width + 14 / zoom;
+          const th = 20 / zoom;
+          ctx.fillStyle = '#5B21B6';
+          ctx.beginPath();
+          ctx.roundRect(m.centroid.x - tw / 2, m.centroid.y - th / 2, tw, th, 4 / zoom);
+          ctx.fill();
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badge, m.centroid.x, m.centroid.y + 0.5 / zoom);
+        }
+      }
+      ctx.restore();
+    }
+
     // Multi-selection group bounding box
     if (selectedWallIds.length + selectedOpeningIds.length > 1) {
       let minGX = Infinity;
@@ -1227,9 +1622,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       (activeTool === 'outer-wall' ||
         activeTool === 'inner-wall' ||
         activeTool === 'dimension' ||
+        activeTool === 'area' ||
         activeTool === 'calibrate' ||
         Boolean(draggingEndpoint) ||
         Boolean(draggingDimEndpoint) ||
+        Boolean(draggingAreaVertex) ||
         Boolean(activeWallPoint))
     ) {
       ctx.save();
@@ -1247,15 +1644,25 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       }
 
       ctx.strokeStyle =
-        snapState.snapType === 'endpoint' || snapState.snapType === 'midpoint'
+        snapState.snapType === 'endpoint' && snapState.welded
+          ? '#059669'
+          : snapState.snapType === 'endpoint' || snapState.snapType === 'midpoint'
           ? '#2563EB'
           : '#0EA5E9';
-      ctx.fillStyle = 'rgba(37, 99, 235, 0.18)';
+      ctx.fillStyle =
+        snapState.snapType === 'endpoint' && snapState.welded
+          ? 'rgba(5, 150, 105, 0.22)'
+          : 'rgba(37, 99, 235, 0.18)';
       ctx.lineWidth = 1.6 / zoom;
       const r = 6 / zoom;
       if (snapState.snapType === 'endpoint') {
         ctx.strokeRect(snapState.point.x - r, snapState.point.y - r, r * 2, r * 2);
         ctx.fillRect(snapState.point.x - r, snapState.point.y - r, r * 2, r * 2);
+        if (snapState.welded) {
+          ctx.beginPath();
+          ctx.arc(snapState.point.x, snapState.point.y, r * 1.75, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       } else if (snapState.snapType === 'midpoint') {
         ctx.beginPath();
         ctx.moveTo(snapState.point.x, snapState.point.y - r * 1.15);
@@ -1279,6 +1686,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   }, [
     activeTool,
     activeWallPoint,
+    areaMeasurements,
+    areaPoints,
     calPointA,
     calibration,
     cursorWorld,
@@ -1286,6 +1695,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     detectedRooms,
     dimStart,
     dimensions,
+    draggingAreaVertex,
     draggingDimEndpoint,
     draggingEndpoint,
     drawStart,
@@ -1293,8 +1703,10 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     labels,
     layers,
     marqueeBox,
+    openingDefaults,
     openings,
     pan,
+    selectedAreaId,
     selectedDimensionId,
     selectedLabelId,
     selectedOpeningIds,
@@ -1306,6 +1718,9 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     wallLineWeights,
     walls,
     zoom,
+    northAngleDeg,
+    draggingCompass,
+    compassHovered,
   ]);
 
   const hitTestOpening = (worldPt: Point): WallOpening | null => {
@@ -1427,14 +1842,32 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     return null;
   };
 
+  const hitTestArea = (worldPt: Point): AreaMeasurement | null => {
+    const edgeTol = 10 / zoom;
+    for (let i = areaMeasurements.length - 1; i >= 0; i--) {
+      const area = areaMeasurements[i];
+      if (area.points.length < 3) continue;
+      if (pointInPolygon(worldPt, area.points)) return area;
+      for (let j = 0; j < area.points.length; j++) {
+        const a = area.points[j];
+        const b = area.points[(j + 1) % area.points.length];
+        if (closestPointOnSegment(worldPt, a, b).dist <= edgeTol) {
+          return area;
+        }
+      }
+    }
+    return null;
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (labelPrompt) return;
 
-    // Right click ends current wall polyline chain or manual dimension line
+    // Right click ends current wall polyline chain, manual dimension line, or area polygon
     if (e.button === 2) {
       setDrawStart(null);
       setDimStart(null);
       dimDownPointRef.current = null;
+      setAreaPoints([]);
       onSetActiveWallPoint(null);
       return;
     }
@@ -1455,8 +1888,24 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
 
     const rawWorld = screenToWorld(e.clientX, e.clientY);
 
+    // Interactive compass rose hit test (drag or click to rotate North direction)
+    {
+      const compassCenter = { x: underlayWidth - 38, y: 38 };
+      if (distance(rawWorld, compassCenter) <= Math.max(22, 22 / zoom)) {
+        setDraggingCompass(true);
+        const dx = rawWorld.x - compassCenter.x;
+        const dy = rawWorld.y - compassCenter.y;
+        if (Math.hypot(dx, dy) > 2) {
+          const rawDeg = ((Math.atan2(dx, -dy) * 180) / Math.PI + 360) % 360;
+          const step = e.shiftKey ? 1 : 5;
+          onChangeNorthAngle(Math.round(rawDeg / step) * step);
+        }
+        return;
+      }
+    }
+
     if (activeTool === 'dimension') {
-      const snapped = computeSnappedWorld(rawWorld, dimStart, null, e.ctrlKey);
+      const snapped = computeSnappedWorld(rawWorld, dimStart, null, e.ctrlKey, true);
       if (!dimStart) {
         setDimStart(snapped.point);
         dimDownPointRef.current = snapped.point;
@@ -1467,6 +1916,31 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           dimDownPointRef.current = null;
         }
       }
+      return;
+    }
+
+    if (activeTool === 'area') {
+      const anchor = areaPoints.length > 0 ? areaPoints[areaPoints.length - 1] : null;
+      const snapped = computeSnappedWorld(
+        rawWorld,
+        anchor,
+        null,
+        e.ctrlKey,
+        true,
+        areaPoints
+      );
+      if (areaPoints.length >= 3 && distance(snapped.point, areaPoints[0]) <= 14 / zoom) {
+        onAddAreaMeasurement(areaPoints);
+        setAreaPoints([]);
+        return;
+      }
+      if (
+        areaPoints.length > 0 &&
+        distance(snapped.point, areaPoints[areaPoints.length - 1]) <= 2 / zoom
+      ) {
+        return;
+      }
+      setAreaPoints((prev) => [...prev, snapped.point]);
       return;
     }
 
@@ -1499,10 +1973,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     if (activeTool === 'door' || activeTool === 'window') {
       const defWidth =
         activeTool === 'door'
-          ? defaultDoorVariant === 'double'
-            ? 1.5
-            : 0.9
-          : 1.2;
+          ? openingDefaults.doorWidthMeters
+          : openingDefaults.windowWidthMeters;
       const placement = findWallForOpeningPlacement(
         rawWorld,
         walls,
@@ -1658,10 +2130,30 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         }
       }
 
+      // 1c. Check vertex handles of selected area measurement
+      if (!e.shiftKey && selectedAreaId) {
+        const selArea = areaMeasurements.find((a) => a.id === selectedAreaId);
+        if (selArea) {
+          const handleTol = 11 / zoom;
+          for (let vi = 0; vi < selArea.points.length; vi++) {
+            if (distance(rawWorld, selArea.points[vi]) <= handleTol) {
+              setDraggingAreaVertex({
+                areaId: selArea.id,
+                vertexIndex: vi,
+                downWorld: rawWorld,
+                moved: false,
+              });
+              return;
+            }
+          }
+        }
+      }
+
       // 2. Check openings (doors/windows)
       const hitOp = hitTestOpening(rawWorld);
       if (hitOp) {
         onSelectDimension(null);
+        onSelectArea(null);
         if (e.shiftKey) {
           onToggleSelectOpening(hitOp.id);
           onSelectLabel(null);
@@ -1694,6 +2186,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         const hitDim = hitTestDimension(rawWorld);
         if (hitDim) {
           onSelectDimension(hitDim.id);
+          onSelectArea(null);
           onSelectGroup([], []);
           onSelectLabel(null);
           setDraggingDimBody({
@@ -1713,6 +2206,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         if (hitLbl) {
           onSelectLabel(hitLbl.id);
           onSelectDimension(null);
+          onSelectArea(null);
           onSelectGroup([], []);
           setDraggingLabelId(hitLbl.id);
           const room = detectedRooms.find((r) =>
@@ -1727,6 +2221,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       const hitW = hitTestWall(rawWorld);
       if (hitW) {
         onSelectDimension(null);
+        onSelectArea(null);
         if (e.shiftKey) {
           onToggleSelectWall(hitW.id);
           onSelectLabel(null);
@@ -1760,6 +2255,24 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         return;
       }
 
+      // 4b. Check measured area polygons (in Select & Edit mode)
+      if (!e.shiftKey && activeTool === 'select') {
+        const hitArea = hitTestArea(rawWorld);
+        if (hitArea) {
+          onSelectArea(hitArea.id);
+          onSelectDimension(null);
+          onSelectGroup([], []);
+          onSelectLabel(null);
+          setDraggingAreaBody({
+            areaId: hitArea.id,
+            origPoints: hitArea.points.map((p) => ({ ...p })),
+            downWorld: rawWorld,
+            moved: false,
+          });
+          return;
+        }
+      }
+
       // Empty canvas click: start marquee in Multi-Select mode, or clear selection
       if (activeTool === 'multi-select') {
         setMarqueeBox({
@@ -1774,6 +2287,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         onSelectGroup([], []);
         onSelectLabel(null);
         onSelectDimension(null);
+        onSelectArea(null);
       }
     }
   };
@@ -1791,6 +2305,24 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
 
     const rawWorld = screenToWorld(e.clientX, e.clientY);
     setCursorWorld(rawWorld);
+
+    if (draggingCompass) {
+      const compassCenter = { x: underlayWidth - 38, y: 38 };
+      const dx = rawWorld.x - compassCenter.x;
+      const dy = rawWorld.y - compassCenter.y;
+      if (Math.hypot(dx, dy) > 2) {
+        const rawDeg = ((Math.atan2(dx, -dy) * 180) / Math.PI + 360) % 360;
+        const step = e.shiftKey ? 1 : 5;
+        onChangeNorthAngle(Math.round(rawDeg / step) * step);
+      }
+      return;
+    }
+
+    const nearCompass =
+      distance(rawWorld, { x: underlayWidth - 38, y: 38 }) <= Math.max(22, 22 / zoom);
+    if (nearCompass !== compassHovered) {
+      setCompassHovered(nearCompass);
+    }
 
     if (marqueeBox) {
       setMarqueeBox((prev) => (prev ? { ...prev, current: rawWorld } : null));
@@ -1854,7 +2386,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       }
       let dx = rawDx;
       let dy = rawDy;
-      if (layers.snapToEndpoints) {
+      if (layers.snapEnabled && (layers.snapToEndpoints || layers.autoWeldCorners)) {
         const snap = computeWallGroupSnapDelta(
           walls,
           draggingWallGroup.origWalls,
@@ -1916,6 +2448,53 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       return;
     }
 
+    if (draggingAreaVertex) {
+      if (
+        !draggingAreaVertex.moved &&
+        distance(rawWorld, draggingAreaVertex.downWorld) < 3 / zoom
+      ) {
+        return;
+      }
+      if (!draggingAreaVertex.moved) {
+        setDraggingAreaVertex((prev) => (prev ? { ...prev, moved: true } : null));
+      }
+      const area = areaMeasurements.find((a) => a.id === draggingAreaVertex.areaId);
+      const anchor =
+        area && area.points.length > 1
+          ? area.points[
+              (draggingAreaVertex.vertexIndex - 1 + area.points.length) % area.points.length
+            ]
+          : null;
+      const snapped = computeSnappedWorld(rawWorld, anchor, null, e.ctrlKey, true);
+      setSnapState(snapped);
+      onMoveAreaVertex(
+        draggingAreaVertex.areaId,
+        draggingAreaVertex.vertexIndex,
+        snapped.point,
+        false
+      );
+      return;
+    }
+
+    if (draggingAreaBody) {
+      const dx = rawWorld.x - draggingAreaBody.downWorld.x;
+      const dy = rawWorld.y - draggingAreaBody.downWorld.y;
+      if (!draggingAreaBody.moved && Math.hypot(dx, dy) < 3 / zoom) {
+        return;
+      }
+      if (!draggingAreaBody.moved) {
+        setDraggingAreaBody((prev) => (prev ? { ...prev, moved: true } : null));
+      }
+      onMoveAreaBody(
+        draggingAreaBody.areaId,
+        draggingAreaBody.origPoints,
+        dx,
+        dy,
+        false
+      );
+      return;
+    }
+
     if (draggingLabelId) {
       const room = draggingLabelRoomId
         ? detectedRooms.find((r) => r.id === draggingLabelRoomId)
@@ -1944,6 +2523,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       activeTool === 'outer-wall' ||
       activeTool === 'inner-wall' ||
       activeTool === 'dimension' ||
+      activeTool === 'area' ||
       activeTool === 'calibrate'
     ) {
       const anchor =
@@ -1951,13 +2531,19 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           ? calPointA
           : activeTool === 'dimension'
           ? dimStart
+          : activeTool === 'area'
+          ? areaPoints.length > 0
+            ? areaPoints[areaPoints.length - 1]
+            : null
           : drawStart;
       setSnapState(
         computeSnappedWorld(
           rawWorld,
           anchor,
           null,
-          e.ctrlKey && activeTool !== 'calibrate'
+          e.ctrlKey && activeTool !== 'calibrate',
+          activeTool === 'area' || activeTool === 'dimension',
+          activeTool === 'area' ? areaPoints : []
         )
       );
     } else if (activeWallPoint) {
@@ -1974,6 +2560,10 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (draggingCompass) {
+      setDraggingCompass(false);
+      return;
+    }
     if (isPanning) {
       setIsPanning(false);
       panOriginRef.current = null;
@@ -2050,7 +2640,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         const rawWorld = screenToWorld(e.clientX, e.clientY);
         let dx = rawWorld.x - draggingWallGroup.downWorld.x;
         let dy = rawWorld.y - draggingWallGroup.downWorld.y;
-        if (layers.snapToEndpoints) {
+        if (layers.snapEnabled && (layers.snapToEndpoints || layers.autoWeldCorners)) {
           const snap = computeWallGroupSnapDelta(
             walls,
             draggingWallGroup.origWalls,
@@ -2110,6 +2700,41 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       }
       setDraggingDimBody(null);
     }
+    if (draggingAreaVertex) {
+      if (draggingAreaVertex.moved) {
+        const rawWorld = screenToWorld(e.clientX, e.clientY);
+        const area = areaMeasurements.find((a) => a.id === draggingAreaVertex.areaId);
+        const anchor =
+          area && area.points.length > 1
+            ? area.points[
+                (draggingAreaVertex.vertexIndex - 1 + area.points.length) % area.points.length
+              ]
+            : null;
+        const snapped = computeSnappedWorld(rawWorld, anchor, null, e.ctrlKey, true);
+        onMoveAreaVertex(
+          draggingAreaVertex.areaId,
+          draggingAreaVertex.vertexIndex,
+          snapped.point,
+          true
+        );
+      }
+      setDraggingAreaVertex(null);
+    }
+    if (draggingAreaBody) {
+      if (draggingAreaBody.moved) {
+        const rawWorld = screenToWorld(e.clientX, e.clientY);
+        const dx = rawWorld.x - draggingAreaBody.downWorld.x;
+        const dy = rawWorld.y - draggingAreaBody.downWorld.y;
+        onMoveAreaBody(
+          draggingAreaBody.areaId,
+          draggingAreaBody.origPoints,
+          dx,
+          dy,
+          true
+        );
+      }
+      setDraggingAreaBody(null);
+    }
     if (draggingLabelId) {
       const rawWorld = screenToWorld(e.clientX, e.clientY);
       const room = draggingLabelRoomId
@@ -2127,6 +2752,13 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (activeTool === 'outer-wall' || activeTool === 'inner-wall') {
       setDrawStart(null);
+      return;
+    }
+    if (activeTool === 'area') {
+      if (areaPoints.length >= 3) {
+        onAddAreaMeasurement(areaPoints);
+        setAreaPoints([]);
+      }
       return;
     }
     if (activeTool === 'select') {
@@ -2178,7 +2810,9 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   };
 
   const cursorClass =
-    isPanning || activeTool === 'pan' || spacePressed
+    draggingCompass || compassHovered
+      ? 'cursor-pointer'
+      : isPanning || activeTool === 'pan' || spacePressed
       ? 'cursor-grab active:cursor-grabbing'
       : activeWallPoint
       ? 'cursor-crosshair'
@@ -2207,6 +2841,12 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       ? dimStart
         ? `Click or release at second point (${calibration.isCalibrated ? `${calibration.pxPerMeter.toFixed(1)} px/m` : 'Uncalibrated ~100 px/m'}) · Esc to cancel`
         : `Click or drag two points to measure (${calibration.isCalibrated ? `Scale ${calibration.pxPerMeter.toFixed(1)} px/m` : 'Uncalibrated ~100 px/m — Calibrate for exact scale'})`
+      : activeTool === 'area'
+      ? areaPoints.length >= 3
+        ? `${areaPoints.length} corners placed · Click start corner, double-click, or press Enter to close & update Room Schedule`
+        : areaPoints.length > 0
+        ? `${areaPoints.length} corner${areaPoints.length === 1 ? '' : 's'} placed · Keep clicking inner wall corners (Esc to cancel)`
+        : 'Click inner wall corners to trace a carpet area polygon and update the Room Schedule'
       : activeTool === 'calibrate'
       ? calPointA
         ? 'Click second reference point to set real-world scale'
@@ -2225,10 +2865,12 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       data-wall-count={walls.length}
       data-opening-count={openings.length}
       data-dimension-count={dimensions.length}
+      data-area-count={areaMeasurements.length}
       data-label-count={labels.length}
       data-selected-walls={selectedWallIds.length}
       data-selected-openings={selectedOpeningIds.length}
       data-selected-dimension={selectedDimensionId ?? ''}
+      data-selected-area={selectedAreaId ?? ''}
       data-active-point={activeWallPoint ? `${activeWallPoint.wallId}:${activeWallPoint.endpoint}` : ''}
       data-calibrated={calibration.isCalibrated ? 'true' : 'false'}
       className="relative flex-1 h-full overflow-hidden bg-slate-100 select-none"
@@ -2247,6 +2889,103 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         onContextMenu={(e) => e.preventDefault()}
         className={`w-full h-full block ${cursorClass}`}
       />
+
+      {/* Floating Snap On/Off Quick Bar */}
+      <div
+        role="toolbar"
+        aria-label="Snapping controls"
+        className="absolute top-3 left-3 z-20 flex items-center gap-1 bg-white/95 border border-slate-200 rounded-md px-1.5 py-1 shadow-xs"
+      >
+        <button
+          type="button"
+          data-testid="snap-master-toggle"
+          aria-pressed={layers.snapEnabled}
+          onClick={() => onUpdateLayers({ snapEnabled: !layers.snapEnabled })}
+          data-tooltip="Toggle all drawing and endpoint snapping on or off"
+          data-shortcut="S"
+          className={`px-2 py-1 text-xs font-semibold rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            layers.snapEnabled
+              ? 'bg-slate-900 text-white'
+              : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+          }`}
+        >
+          Snap {layers.snapEnabled ? 'ON' : 'OFF'}
+        </button>
+
+        <span className="h-4 w-px bg-slate-200 mx-0.5 shrink-0" />
+
+        <button
+          type="button"
+          data-testid="snap-weld-toggle"
+          aria-pressed={layers.autoWeldCorners}
+          onClick={() =>
+            onUpdateLayers({ autoWeldCorners: !layers.autoWeldCorners })
+          }
+          data-tooltip="Automatically snap-weld nearby wall endpoints and miter corners flush"
+          className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            !layers.snapEnabled
+              ? 'opacity-45 text-slate-500 hover:bg-slate-100'
+              : layers.autoWeldCorners
+              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Weld
+        </button>
+
+        <button
+          type="button"
+          data-testid="snap-endpoints-toggle"
+          aria-pressed={layers.snapToEndpoints}
+          onClick={() =>
+            onUpdateLayers({ snapToEndpoints: !layers.snapToEndpoints })
+          }
+          data-tooltip="Snap cursor to wall endpoints, midpoints, and T-junctions"
+          className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            !layers.snapEnabled
+              ? 'opacity-45 text-slate-500 hover:bg-slate-100'
+              : layers.snapToEndpoints
+              ? 'bg-blue-50 text-blue-700 border border-blue-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Endpoint
+        </button>
+
+        <button
+          type="button"
+          data-testid="snap-grid-toggle"
+          aria-pressed={layers.snapToGrid}
+          onClick={() => onUpdateLayers({ snapToGrid: !layers.snapToGrid })}
+          data-tooltip="Snap wall and measurement points to the 25 cm drafting grid"
+          className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            !layers.snapEnabled
+              ? 'opacity-45 text-slate-500 hover:bg-slate-100'
+              : layers.snapToGrid
+              ? 'bg-blue-50 text-blue-700 border border-blue-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Grid
+        </button>
+
+        <button
+          type="button"
+          data-testid="snap-ortho-toggle"
+          aria-pressed={layers.orthoLock}
+          onClick={() => onUpdateLayers({ orthoLock: !layers.orthoLock })}
+          data-tooltip="Lock drawing angles to clean 45-degree and 90-degree increments"
+          className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            !layers.snapEnabled
+              ? 'opacity-45 text-slate-500 hover:bg-slate-100'
+              : layers.orthoLock
+              ? 'bg-blue-50 text-blue-700 border border-blue-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Ortho
+        </button>
+      </div>
 
       {/* Contextual drafting hint bar */}
       <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex items-center justify-between gap-4">
@@ -2282,6 +3021,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           />
           <button
             type="submit"
+            data-tooltip="Save this manual label onto the floor plan"
             className="px-2.5 py-1 text-xs font-medium text-white bg-blue-600 rounded hover:bg-blue-700 cursor-pointer"
           >
             Save
@@ -2289,6 +3029,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           <button
             type="button"
             onClick={() => setLabelPrompt(null)}
+            data-tooltip="Cancel placing or editing this label"
             className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 cursor-pointer"
           >
             Cancel
