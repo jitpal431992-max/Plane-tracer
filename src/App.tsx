@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CalibrationModal } from './components/CalibrationModal';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { ExportModal } from './components/ExportModal';
+import { FloorTabsBar } from './components/FloorTabsBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ToolRail } from './components/ToolRail';
 import { ButtonTooltipLayer } from './components/TooltipHelper';
@@ -12,6 +13,7 @@ import type {
   CalibrationState,
   DoorVariant,
   DrawingTextHint,
+  FloorPlanLevel,
   LabelMode,
   LayerSettings,
   ManualDimension,
@@ -34,8 +36,10 @@ import {
   renderSvgToRasterBlob,
   triggerFileDownload,
 } from './utils/exportDrawing';
+import { isPdfFile, renderPdfBytesToUnderlay } from './utils/pdfImport';
 import {
   alignWallToAxis,
+  analyzeInnerPartitionHvac,
   buildRoomScheduleRows,
   computeAreaMeasurementMetrics,
   computeCalibration,
@@ -67,7 +71,15 @@ import {
 } from './utils/geometry';
 
 const STORAGE_KEY = 'plantrace-studio-state-v1';
+const PANEL_WIDTHS_STORAGE_KEY = 'plantrace-panel-widths-v1';
 const DEFAULT_SHEET_SIZE = { width: 1200, height: 820 };
+const DEFAULT_TOOL_RAIL_WIDTH = 208;
+const MIN_TOOL_RAIL_WIDTH = 164;
+const MAX_TOOL_RAIL_WIDTH = 360;
+const DEFAULT_INSPECTOR_WIDTH = 468;
+const MIN_INSPECTOR_WIDTH = 320;
+const MAX_INSPECTOR_WIDTH = 760;
+const MIN_CANVAS_WIDTH = 280;
 
 interface SnapshotState {
   walls: WallSegment[];
@@ -95,6 +107,7 @@ const DEFAULT_LAYERS: LayerSettings = {
   showRoomLabels: true,
   showManualLabels: true,
   showWallThickness: true,
+  showHvacOverlay: true,
   snapEnabled: true,
   snapToGrid: false,
   snapToEndpoints: true,
@@ -114,10 +127,47 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+function createEmptyFloor(id: string, name: string, unit: UnitType = 'm'): FloorPlanLevel {
+  return {
+    id,
+    name,
+    walls: [],
+    openings: [],
+    dimensions: [],
+    areaMeasurements: [],
+    labels: [],
+    calibration: { ...DEFAULT_CALIBRATION, unit },
+    underlayDataUrl: null,
+    underlaySize: { ...DEFAULT_SHEET_SIZE },
+    drawingTextHints: [],
+    roomHvacTags: {},
+    pdfMeta: null,
+  };
+}
+
+function slugifyFloorName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'floor';
+}
+
+const INITIAL_FLOOR = createEmptyFloor('floor-1', 'Ground Floor');
+
 export default function App() {
+  const [floors, setFloors] = useState<FloorPlanLevel[]>([INITIAL_FLOOR]);
+  const [activeFloorId, setActiveFloorId] = useState<string>(INITIAL_FLOOR.id);
+  const pdfBytesByFloorRef = useRef<Map<string, ArrayBuffer>>(new Map());
+  const hasHydratedRef = useRef(false);
+
   const [underlayDataUrl, setUnderlayDataUrl] = useState<string | null>(null);
   const [underlayImage, setUnderlayImage] = useState<HTMLImageElement | null>(null);
   const [underlaySize, setUnderlaySize] = useState(DEFAULT_SHEET_SIZE);
+  const pdfBytesRef = useRef<ArrayBuffer | null>(null);
+  const [pdfMeta, setPdfMeta] = useState<{
+    fileName: string;
+    pageNumber: number;
+    pageCount: number;
+  } | null>(null);
+  const [isLoadingPdf, setIsLoadingPdf] = useState(false);
+  const [roomHvacTags, setRoomHvacTags] = useState<Record<string, boolean>>({});
 
   const [walls, setWalls] = useState<WallSegment[]>([]);
   const [openings, setOpenings] = useState<WallOpening[]>([]);
@@ -136,6 +186,101 @@ export default function App() {
   const [selectedAreaId, setSelectedAreaId] = useState<string | null>(null);
   const [activeWallPoint, setActiveWallPoint] = useState<ActiveWallPoint | null>(null);
   const [hoveredRoomId, setHoveredRoomId] = useState<string | null>(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [focusRoomNonce, setFocusRoomNonce] = useState<number>(0);
+  const [toolRailWidth, setToolRailWidth] = useState<number>(DEFAULT_TOOL_RAIL_WIDTH);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(DEFAULT_INSPECTOR_WIDTH);
+  const [resizingPanel, setResizingPanel] = useState<'left' | 'right' | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const resizeDragRef = useRef<{
+    side: 'left' | 'right';
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  // Hydrate saved panel widths
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(PANEL_WIDTHS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed.toolRailWidth === 'number') {
+        setToolRailWidth(
+          Math.max(MIN_TOOL_RAIL_WIDTH, Math.min(MAX_TOOL_RAIL_WIDTH, parsed.toolRailWidth))
+        );
+      }
+      if (typeof parsed.inspectorWidth === 'number') {
+        setInspectorWidth(
+          Math.max(MIN_INSPECTOR_WIDTH, Math.min(MAX_INSPECTOR_WIDTH, parsed.inspectorWidth))
+        );
+      }
+    } catch {
+      // Ignore malformed storage
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        PANEL_WIDTHS_STORAGE_KEY,
+        JSON.stringify({ toolRailWidth, inspectorWidth })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [toolRailWidth, inspectorWidth]);
+
+  const handleStartPanelResize = useCallback(
+    (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setResizingPanel(side);
+      resizeDragRef.current = {
+        side,
+        startX: e.clientX,
+        startWidth: side === 'left' ? toolRailWidth : inspectorWidth,
+      };
+    },
+    [inspectorWidth, toolRailWidth]
+  );
+
+  const handleMovePanelResize = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = resizeDragRef.current;
+      if (!drag) return;
+      const totalWidth = mainRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+      const delta = e.clientX - drag.startX;
+      if (drag.side === 'left') {
+        const maxAllowed = Math.min(
+          MAX_TOOL_RAIL_WIDTH,
+          Math.max(MIN_TOOL_RAIL_WIDTH, totalWidth - inspectorWidth - MIN_CANVAS_WIDTH)
+        );
+        const next = Math.round(
+          Math.max(MIN_TOOL_RAIL_WIDTH, Math.min(maxAllowed, drag.startWidth + delta))
+        );
+        setToolRailWidth(next);
+      } else {
+        const maxAllowed = Math.min(
+          MAX_INSPECTOR_WIDTH,
+          Math.max(MIN_INSPECTOR_WIDTH, totalWidth - toolRailWidth - MIN_CANVAS_WIDTH)
+        );
+        const next = Math.round(
+          Math.max(MIN_INSPECTOR_WIDTH, Math.min(maxAllowed, drag.startWidth - delta))
+        );
+        setInspectorWidth(next);
+      }
+    },
+    [inspectorWidth, toolRailWidth]
+  );
+
+  const handleEndPanelResize = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeDragRef.current) return;
+    resizeDragRef.current = null;
+    setResizingPanel(null);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  }, []);
   const [wallLineWeights, setWallLineWeights] = useState<WallLineWeights>({
     outerMm: 240,
     innerMm: 110,
@@ -193,18 +338,12 @@ export default function App() {
     img.src = underlayDataUrl;
   }, [underlayDataUrl]);
 
-  // Initialize from localStorage
+  // Initialize from localStorage (supports multi-floor format & migrates legacy single-floor saves)
   useEffect(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed.walls)) setWalls(parsed.walls);
-        if (Array.isArray(parsed.openings)) setOpenings(parsed.openings);
-        if (Array.isArray(parsed.dimensions)) setDimensions(parsed.dimensions);
-        if (Array.isArray(parsed.areaMeasurements)) setAreaMeasurements(parsed.areaMeasurements);
-        if (Array.isArray(parsed.labels)) setLabels(parsed.labels);
-        if (parsed.calibration) setCalibration(parsed.calibration);
         if (parsed.labelMode) setLabelMode(parsed.labelMode);
         if (parsed.layers) setLayers((prev) => ({ ...prev, ...parsed.layers }));
         if (parsed.wallLineWeights) {
@@ -216,25 +355,138 @@ export default function App() {
         if (parsed.openingDefaults) {
           setOpeningDefaults((prev) => ({ ...prev, ...parsed.openingDefaults }));
         }
-        if (Array.isArray(parsed.drawingTextHints)) {
-          setDrawingTextHints(parsed.drawingTextHints);
-        }
-        if (parsed.underlayDataUrl) {
-          setUnderlayDataUrl(parsed.underlayDataUrl);
-        }
         if (typeof parsed.northAngleDeg === 'number') {
           setNorthAngleDeg(normalizeNorthAngle(parsed.northAngleDeg));
+        }
+
+        if (Array.isArray(parsed.floors) && parsed.floors.length > 0) {
+          const loadedFloors: FloorPlanLevel[] = parsed.floors.map(
+            (f: Partial<FloorPlanLevel>, idx: number) => ({
+              id: typeof f.id === 'string' && f.id ? f.id : `floor-${idx + 1}`,
+              name: typeof f.name === 'string' && f.name ? f.name : `Floor ${idx + 1}`,
+              walls: Array.isArray(f.walls) ? f.walls : [],
+              openings: Array.isArray(f.openings) ? f.openings : [],
+              dimensions: Array.isArray(f.dimensions) ? f.dimensions : [],
+              areaMeasurements: Array.isArray(f.areaMeasurements) ? f.areaMeasurements : [],
+              labels: Array.isArray(f.labels) ? f.labels : [],
+              calibration: f.calibration ?? DEFAULT_CALIBRATION,
+              underlayDataUrl: f.underlayDataUrl ?? null,
+              underlaySize: f.underlaySize ?? DEFAULT_SHEET_SIZE,
+              drawingTextHints: Array.isArray(f.drawingTextHints) ? f.drawingTextHints : [],
+              roomHvacTags:
+                f.roomHvacTags && typeof f.roomHvacTags === 'object' ? f.roomHvacTags : {},
+              pdfMeta: f.pdfMeta ?? null,
+            })
+          );
+          const target =
+            loadedFloors.find((f) => f.id === parsed.activeFloorId) ?? loadedFloors[0];
+          setFloors(loadedFloors);
+          setActiveFloorId(target.id);
+          setWalls(target.walls);
+          setOpenings(target.openings);
+          setDimensions(target.dimensions);
+          setAreaMeasurements(target.areaMeasurements);
+          setLabels(target.labels);
+          setCalibration(target.calibration);
+          setUnderlayDataUrl(target.underlayDataUrl);
+          setUnderlaySize(target.underlaySize);
+          setDrawingTextHints(target.drawingTextHints);
+          setRoomHvacTags(target.roomHvacTags);
+          setPdfMeta(target.pdfMeta ?? null);
+        } else {
+          // Legacy single-floor migration
+          const migrated: FloorPlanLevel = {
+            id: 'floor-1',
+            name: 'Ground Floor',
+            walls: Array.isArray(parsed.walls) ? parsed.walls : [],
+            openings: Array.isArray(parsed.openings) ? parsed.openings : [],
+            dimensions: Array.isArray(parsed.dimensions) ? parsed.dimensions : [],
+            areaMeasurements: Array.isArray(parsed.areaMeasurements)
+              ? parsed.areaMeasurements
+              : [],
+            labels: Array.isArray(parsed.labels) ? parsed.labels : [],
+            calibration: parsed.calibration ?? DEFAULT_CALIBRATION,
+            underlayDataUrl: parsed.underlayDataUrl ?? null,
+            underlaySize: DEFAULT_SHEET_SIZE,
+            drawingTextHints: Array.isArray(parsed.drawingTextHints)
+              ? parsed.drawingTextHints
+              : [],
+            roomHvacTags:
+              parsed.roomHvacTags && typeof parsed.roomHvacTags === 'object'
+                ? parsed.roomHvacTags
+                : {},
+            pdfMeta: null,
+          };
+          setFloors([migrated]);
+          setActiveFloorId(migrated.id);
+          setWalls(migrated.walls);
+          setOpenings(migrated.openings);
+          setDimensions(migrated.dimensions);
+          setAreaMeasurements(migrated.areaMeasurements);
+          setLabels(migrated.labels);
+          setCalibration(migrated.calibration);
+          setUnderlayDataUrl(migrated.underlayDataUrl);
+          setDrawingTextHints(migrated.drawingTextHints);
+          setRoomHvacTags(migrated.roomHvacTags);
         }
       }
     } catch {
       // Ignore corrupted localStorage
+    } finally {
+      hasHydratedRef.current = true;
     }
   }, []);
 
+  // Build up-to-date floors list reflecting the live active floor fields
+  const liveFloors = useMemo<FloorPlanLevel[]>(
+    () =>
+      floors.map((f) =>
+        f.id === activeFloorId
+          ? {
+              ...f,
+              walls,
+              openings,
+              dimensions,
+              areaMeasurements,
+              labels,
+              calibration,
+              underlayDataUrl,
+              underlaySize,
+              drawingTextHints,
+              roomHvacTags,
+              pdfMeta,
+            }
+          : f
+      ),
+    [
+      activeFloorId,
+      areaMeasurements,
+      calibration,
+      dimensions,
+      drawingTextHints,
+      floors,
+      labels,
+      openings,
+      pdfMeta,
+      roomHvacTags,
+      underlayDataUrl,
+      underlaySize,
+      walls,
+    ]
+  );
+
+  const activeFloor = useMemo(
+    () => liveFloors.find((f) => f.id === activeFloorId) ?? liveFloors[0],
+    [activeFloorId, liveFloors]
+  );
+
   // Persist project state cleanly
   useEffect(() => {
+    if (!hasHydratedRef.current) return;
     try {
       const payload = {
+        floors: liveFloors,
+        activeFloorId,
         walls,
         openings,
         dimensions,
@@ -249,26 +501,30 @@ export default function App() {
         underlayDataUrl,
         drawingTextHints,
         northAngleDeg,
+        roomHvacTags,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota errors
     }
   }, [
-    walls,
-    openings,
-    dimensions,
+    activeFloorId,
     areaMeasurements,
-    labels,
     calibration,
-    labelMode,
-    layers,
-    wallLineWeights,
     defaultDoorVariant,
-    openingDefaults,
-    underlayDataUrl,
+    dimensions,
     drawingTextHints,
+    labelMode,
+    labels,
+    layers,
+    liveFloors,
     northAngleDeg,
+    openingDefaults,
+    openings,
+    roomHvacTags,
+    underlayDataUrl,
+    wallLineWeights,
+    walls,
   ]);
 
   const commitHistory = useCallback(
@@ -300,6 +556,7 @@ export default function App() {
     setSelectedDimensionId(null);
     setSelectedAreaId(null);
     setActiveWallPoint(null);
+    setSelectedRoomId(null);
   }, []);
 
   const handleUndo = useCallback(() => {
@@ -340,6 +597,17 @@ export default function App() {
     [walls, calibration.pxPerMeter]
   );
 
+  const partitionHvacSpans = useMemo(
+    () =>
+      analyzeInnerPartitionHvac(
+        walls,
+        detectedRooms,
+        roomHvacTags,
+        calibration.pxPerMeter
+      ),
+    [walls, detectedRooms, roomHvacTags, calibration.pxPerMeter]
+  );
+
   const roomScheduleRows = useMemo(
     () =>
       buildRoomScheduleRows(
@@ -351,7 +619,8 @@ export default function App() {
         calibration.pxPerMeter,
         walls,
         openings,
-        northAngleDeg
+        northAngleDeg,
+        roomHvacTags
       ),
     [
       detectedRooms,
@@ -363,6 +632,7 @@ export default function App() {
       walls,
       openings,
       northAngleDeg,
+      roomHvacTags,
     ]
   );
 
@@ -543,7 +813,44 @@ export default function App() {
   ]);
 
   // Handlers
-  const handleUploadImage = (file: File) => {
+  const handleUploadImage = async (file: File) => {
+    if (isPdfFile(file)) {
+      setIsLoadingPdf(true);
+      try {
+        const buffer = await file.arrayBuffer();
+        const result = await renderPdfBytesToUnderlay(buffer, 1);
+        pdfBytesRef.current = buffer;
+        pdfBytesByFloorRef.current.set(activeFloorId, buffer);
+        setPdfMeta({
+          fileName: file.name,
+          pageNumber: result.pageNumber,
+          pageCount: result.pageCount,
+        });
+        setDrawingTextHints(result.textHints);
+        setUnderlaySize({ width: result.width, height: result.height });
+        setUnderlayDataUrl(result.dataUrl);
+        setLayers((prev) => ({ ...prev, showUnderlay: true }));
+        setFitNonce((n) => n + 1);
+        showNotice(
+          result.pageCount > 1
+            ? `Loaded PDF floor plan: ${file.name} (Page 1 of ${result.pageCount})`
+            : `Loaded PDF floor plan: ${file.name}`
+        );
+      } catch {
+        pdfBytesRef.current = null;
+        pdfBytesByFloorRef.current.delete(activeFloorId);
+        setPdfMeta(null);
+        showNotice(`Could not load PDF: ${file.name}. Ensure it is valid and not password-protected.`);
+      } finally {
+        setIsLoadingPdf(false);
+      }
+      return;
+    }
+
+    pdfBytesRef.current = null;
+    pdfBytesByFloorRef.current.delete(activeFloorId);
+    setPdfMeta(null);
+
     const isSvg =
       file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
 
@@ -569,6 +876,35 @@ export default function App() {
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const handleChangePdfPage = async (nextPage: number) => {
+    const bytes = pdfBytesRef.current;
+    if (!bytes || !pdfMeta) return;
+    if (nextPage < 1 || nextPage > pdfMeta.pageCount || nextPage === pdfMeta.pageNumber) {
+      return;
+    }
+    setIsLoadingPdf(true);
+    try {
+      const result = await renderPdfBytesToUnderlay(bytes, nextPage);
+      setPdfMeta({
+        fileName: pdfMeta.fileName,
+        pageNumber: result.pageNumber,
+        pageCount: result.pageCount,
+      });
+      setDrawingTextHints(result.textHints);
+      setUnderlaySize({ width: result.width, height: result.height });
+      setUnderlayDataUrl(result.dataUrl);
+      setLayers((prev) => ({ ...prev, showUnderlay: true }));
+      setFitNonce((n) => n + 1);
+      showNotice(
+        `Showing page ${result.pageNumber} of ${result.pageCount} (${pdfMeta.fileName})`
+      );
+    } catch {
+      showNotice(`Failed to render page ${nextPage} of ${pdfMeta.fileName}`);
+    } finally {
+      setIsLoadingPdf(false);
+    }
   };
 
   const handleUpdateWallLineWeights = (patch: Partial<WallLineWeights>) => {
@@ -1097,41 +1433,25 @@ export default function App() {
   };
 
   const handleSelectRoomRow = (row: RoomScheduleRow) => {
+    setSelectedRoomId(row.room.id);
+    setFocusRoomNonce((n) => n + 1);
+    setSelectedWallIds([]);
+    setSelectedOpeningIds([]);
+    setSelectedDimensionId(null);
+    setActiveWallPoint(null);
+    setActiveTool('select');
     if (row.areaMeasurementId) {
       setSelectedAreaId(row.areaMeasurementId);
-      setSelectedDimensionId(null);
       setSelectedLabelId(null);
-      setSelectedWallIds([]);
-      setSelectedOpeningIds([]);
-      setActiveWallPoint(null);
-      setActiveTool('select');
       return;
     }
     if (row.matchedLabelId) {
       setSelectedLabelId(row.matchedLabelId);
       setSelectedAreaId(null);
-      setSelectedWallIds([]);
-      setSelectedOpeningIds([]);
-      setActiveWallPoint(null);
-      setActiveTool('select');
       return;
     }
-    const lbl: PlanLabel = {
-      id: makeId('room'),
-      position: row.room.centroid,
-      text: row.label,
-      subtext: row.areaFormatted,
-      source: 'auto',
-      kind: 'room',
-      fontSize: 13,
-    };
-    commitHistory(walls, [...labels, lbl], openings);
-    setSelectedLabelId(lbl.id);
+    setSelectedLabelId(null);
     setSelectedAreaId(null);
-    setSelectedWallIds([]);
-    setSelectedOpeningIds([]);
-    setActiveWallPoint(null);
-    setActiveTool('select');
   };
 
   const runAutoLabelRooms = useCallback(
@@ -1361,6 +1681,162 @@ export default function App() {
     }
   };
 
+  const applyFloorToActiveState = useCallback(
+    (target: FloorPlanLevel) => {
+      setActiveFloorId(target.id);
+      setWalls(target.walls);
+      setOpenings(target.openings);
+      setDimensions(target.dimensions);
+      setAreaMeasurements(target.areaMeasurements);
+      setLabels(target.labels);
+      setCalibration(target.calibration);
+      setUnderlayDataUrl(target.underlayDataUrl);
+      setUnderlaySize(target.underlaySize);
+      setDrawingTextHints(target.drawingTextHints);
+      setRoomHvacTags(target.roomHvacTags ?? {});
+      setPdfMeta(target.pdfMeta ?? null);
+      pdfBytesRef.current = pdfBytesByFloorRef.current.get(target.id) ?? null;
+      setPast([]);
+      setFuture([]);
+      clearAllSelections();
+      setHoveredRoomId(null);
+      setFitNonce((n) => n + 1);
+    },
+    [clearAllSelections]
+  );
+
+  const handleSelectFloor = useCallback(
+    (targetFloorId: string) => {
+      if (targetFloorId === activeFloorId) return;
+      const target = liveFloors.find((f) => f.id === targetFloorId);
+      if (!target) return;
+      setFloors(liveFloors);
+      applyFloorToActiveState(target);
+      showNotice(`Switched to ${target.name}`);
+    },
+    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice]
+  );
+
+  const handleAddFloor = useCallback(
+    (name: string) => {
+      const nextFloor = createEmptyFloor(makeId('floor'), name, calibration.unit);
+      setFloors([...liveFloors, nextFloor]);
+      applyFloorToActiveState(nextFloor);
+      showNotice(`Added floor: ${name}`);
+    },
+    [applyFloorToActiveState, calibration.unit, liveFloors, showNotice]
+  );
+
+  const handleRenameFloor = useCallback(
+    (floorId: string, nextName: string) => {
+      setFloors(
+        liveFloors.map((f) => (f.id === floorId ? { ...f, name: nextName } : f))
+      );
+      showNotice(`Renamed floor to ${nextName}`);
+    },
+    [liveFloors, showNotice]
+  );
+
+  const handleDuplicateFloor = useCallback(
+    (floorId: string) => {
+      const source = liveFloors.find((f) => f.id === floorId);
+      if (!source) return;
+      const newId = makeId('floor');
+      const copy: FloorPlanLevel = {
+        ...source,
+        id: newId,
+        name: `${source.name} (Copy)`,
+        walls: source.walls.map((w) => ({
+          ...w,
+          start: { ...w.start },
+          end: { ...w.end },
+        })),
+        openings: source.openings.map((o) => ({ ...o })),
+        dimensions: source.dimensions.map((d) => ({
+          ...d,
+          start: { ...d.start },
+          end: { ...d.end },
+        })),
+        areaMeasurements: source.areaMeasurements.map((a) => ({
+          ...a,
+          points: a.points.map((p) => ({ ...p })),
+        })),
+        labels: source.labels.map((l) => ({ ...l, position: { ...l.position } })),
+        calibration: { ...source.calibration },
+        underlaySize: { ...source.underlaySize },
+        drawingTextHints: source.drawingTextHints.map((h) => ({
+          ...h,
+          position: { ...h.position },
+        })),
+        roomHvacTags: { ...source.roomHvacTags },
+        pdfMeta: source.pdfMeta ? { ...source.pdfMeta } : null,
+      };
+      const sourceBytes = pdfBytesByFloorRef.current.get(source.id);
+      if (sourceBytes) {
+        pdfBytesByFloorRef.current.set(newId, sourceBytes);
+      }
+      setFloors([...liveFloors, copy]);
+      applyFloorToActiveState(copy);
+      showNotice(`Duplicated ${source.name}`);
+    },
+    [applyFloorToActiveState, liveFloors, showNotice]
+  );
+
+  const handleDeleteFloor = useCallback(
+    (floorId: string) => {
+      if (liveFloors.length <= 1) return;
+      const idx = liveFloors.findIndex((f) => f.id === floorId);
+      if (idx === -1) return;
+      const removed = liveFloors[idx];
+      const remaining = liveFloors.filter((f) => f.id !== floorId);
+      pdfBytesByFloorRef.current.delete(floorId);
+      setFloors(remaining);
+      if (floorId === activeFloorId) {
+        const nextTarget = remaining[Math.max(0, idx - 1)];
+        applyFloorToActiveState(nextTarget);
+      }
+      showNotice(`Deleted floor: ${removed.name}`);
+    },
+    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice]
+  );
+
+  const handleSetRoomHvac = useCallback(
+    (roomId: string, value: boolean | undefined) => {
+      const nextTags = { ...roomHvacTags };
+      if (value === undefined) {
+        delete nextTags[roomId];
+      } else {
+        nextTags[roomId] = value;
+      }
+      setRoomHvacTags(nextTags);
+
+      if (value === undefined) {
+        showNotice('Cleared HVAC tag');
+        return;
+      }
+      const nextSpans = analyzeInnerPartitionHvac(
+        walls,
+        detectedRooms,
+        nextTags,
+        calibration.pxPerMeter
+      );
+      const untaggedAdjCount = nextSpans.filter(
+        (s) =>
+          (s.roomAId === roomId && s.roomBId && s.roomBHvac === undefined) ||
+          (s.roomBId === roomId && s.roomAId && s.roomAHvac === undefined)
+      ).length;
+      const statusText = value ? 'HVAC: Yes' : 'HVAC: No';
+      showNotice(
+        untaggedAdjCount > 0
+          ? `Marked ${statusText} · ${untaggedAdjCount} adjacent partition room${
+              untaggedAdjCount === 1 ? '' : 's'
+            } untagged`
+          : `Marked ${statusText}`
+      );
+    },
+    [calibration.pxPerMeter, detectedRooms, roomHvacTags, showNotice, walls]
+  );
+
   const handleClearAll = () => {
     if (
       walls.length === 0 &&
@@ -1372,6 +1848,7 @@ export default function App() {
       return;
     }
     commitHistory([], [], [], [], []);
+    setRoomHvacTags({});
     clearAllSelections();
     showNotice('Cleared traced walls, openings, dimensions, areas, and labels');
   };
@@ -1379,6 +1856,8 @@ export default function App() {
   const handleChangeNorthAngle = useCallback((deg: number) => {
     setNorthAngleDeg(normalizeNorthAngle(deg));
   }, []);
+
+  const floorSlug = slugifyFloorName(activeFloor.name);
 
   const buildExportSvgMarkup = (includeUnderlay: boolean) =>
     buildDrawingSvg({
@@ -1394,11 +1873,13 @@ export default function App() {
       underlayDataUrl,
       includeUnderlay,
       northAngleDeg,
+      roomHvacTags,
+      floorName: activeFloor.name,
     });
 
   const handleExportSvg = (includeUnderlay: boolean) => {
     const svg = buildExportSvgMarkup(includeUnderlay);
-    triggerFileDownload('floor-plan-traced.svg', svg, 'image/svg+xml');
+    triggerFileDownload(`floor-plan-${floorSlug}.svg`, svg, 'image/svg+xml');
     setExportOpen(false);
     showNotice('Downloaded SVG vector line drawing');
   };
@@ -1448,7 +1929,7 @@ export default function App() {
       const scaleNote = calibration.isCalibrated
         ? `Scale ${calibration.pxPerMeter.toFixed(1)} px/m`
         : 'Uncalibrated';
-      const footer = `PlanTrace Studio - ${scaleNote} - ${detectedRooms.length} rooms (${formatArea(
+      const footer = `PlanTrace Studio - ${activeFloor.name} - ${scaleNote} - ${detectedRooms.length} rooms (${formatArea(
         totalRoomAreaSqM,
         calibration.unit
       )}) - ${walls.length} walls, ${openings.length} openings`;
@@ -1458,7 +1939,7 @@ export default function App() {
         underlaySize.height * 2,
         footer
       );
-      triggerFileDownload('floor-plan-traced.pdf', pdfBytes, 'application/pdf');
+      triggerFileDownload(`floor-plan-${floorSlug}.pdf`, pdfBytes, 'application/pdf');
       showNotice('Downloaded PDF architectural sheet');
     }
     setExportOpen(false);
@@ -1494,9 +1975,27 @@ export default function App() {
         onOpenExport={() => setExportOpen(true)}
         hasUnderlay={Boolean(underlayImage)}
         wallCount={walls.length}
+        isLoadingPdf={isLoadingPdf}
+        pdfPageInfo={pdfMeta}
+        onChangePdfPage={handleChangePdfPage}
       />
 
-      <main className="flex-1 flex min-h-0 overflow-hidden">
+      <FloorTabsBar
+        floors={liveFloors}
+        activeFloorId={activeFloorId}
+        onSelectFloor={handleSelectFloor}
+        onAddFloor={handleAddFloor}
+        onRenameFloor={handleRenameFloor}
+        onDuplicateFloor={handleDuplicateFloor}
+        onDeleteFloor={handleDeleteFloor}
+      />
+
+      <main
+        ref={mainRef}
+        className={`flex-1 flex min-h-0 overflow-hidden ${
+          resizingPanel ? 'cursor-col-resize select-none' : ''
+        }`}
+      >
         <ToolRail
           activeTool={activeTool}
           onSelectTool={handleSelectTool}
@@ -1510,7 +2009,37 @@ export default function App() {
           onResetView={() => setFitNonce((n) => n + 1)}
           wallLineWeights={wallLineWeights}
           onUpdateWallLineWeights={handleUpdateWallLineWeights}
+          widthPx={toolRailWidth}
         />
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize drawing tools panel"
+          aria-valuemin={MIN_TOOL_RAIL_WIDTH}
+          aria-valuemax={MAX_TOOL_RAIL_WIDTH}
+          aria-valuenow={toolRailWidth}
+          data-testid="resize-left-panel-handle"
+          data-tooltip="Drag to resize Drawing Tools panel (double-click to reset)"
+          onPointerDown={(e) => handleStartPanelResize('left', e)}
+          onPointerMove={handleMovePanelResize}
+          onPointerUp={handleEndPanelResize}
+          onPointerCancel={handleEndPanelResize}
+          onDoubleClick={() => setToolRailWidth(DEFAULT_TOOL_RAIL_WIDTH)}
+          className={`group relative w-1.5 -ml-[3px] -mr-[3px] z-20 shrink-0 cursor-col-resize flex items-center justify-center transition-colors ${
+            resizingPanel === 'left'
+              ? 'bg-blue-500/20'
+              : 'hover:bg-blue-500/15'
+          }`}
+        >
+          <span
+            className={`w-[2px] h-10 rounded-full transition-colors ${
+              resizingPanel === 'left'
+                ? 'bg-blue-600'
+                : 'bg-slate-300/80 group-hover:bg-blue-500'
+            }`}
+          />
+        </div>
 
         <div className="relative flex-1 flex min-w-0 min-h-0">
           <DraftingCanvas
@@ -1525,6 +2054,9 @@ export default function App() {
             detectedRooms={detectedRooms}
             hoveredRoomId={hoveredRoomId}
             onHoverRoom={setHoveredRoomId}
+            selectedRoomId={selectedRoomId}
+            onSelectRoom={setSelectedRoomId}
+            focusRoomNonce={focusRoomNonce}
             calibration={calibration}
             layers={layers}
             onUpdateLayers={(patch) => setLayers((prev) => ({ ...prev, ...patch }))}
@@ -1568,6 +2100,8 @@ export default function App() {
             }
             northAngleDeg={northAngleDeg}
             onChangeNorthAngle={handleChangeNorthAngle}
+            roomHvacTags={roomHvacTags}
+            partitionHvacSpans={partitionHvacSpans}
             fitNonce={fitNonce}
           />
 
@@ -1575,11 +2109,40 @@ export default function App() {
             <div
               role="status"
               aria-live="polite"
-              className="absolute top-3 left-1/2 -translate-x-1/2 z-30 bg-slate-900 text-white text-xs font-medium px-3.5 py-2 rounded-md shadow-md whitespace-nowrap"
+              className="absolute bottom-14 left-1/2 -translate-x-1/2 z-30 bg-slate-900 text-white text-xs font-medium px-3.5 py-2 rounded-md shadow-md whitespace-nowrap"
             >
               {notice}
             </div>
           )}
+        </div>
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize room schedule and properties panel"
+          aria-valuemin={MIN_INSPECTOR_WIDTH}
+          aria-valuemax={MAX_INSPECTOR_WIDTH}
+          aria-valuenow={inspectorWidth}
+          data-testid="resize-right-panel-handle"
+          data-tooltip="Drag to resize Room Schedule & Inspector panel (double-click to reset)"
+          onPointerDown={(e) => handleStartPanelResize('right', e)}
+          onPointerMove={handleMovePanelResize}
+          onPointerUp={handleEndPanelResize}
+          onPointerCancel={handleEndPanelResize}
+          onDoubleClick={() => setInspectorWidth(DEFAULT_INSPECTOR_WIDTH)}
+          className={`group relative w-1.5 -ml-[3px] -mr-[3px] z-20 shrink-0 cursor-col-resize flex items-center justify-center transition-colors ${
+            resizingPanel === 'right'
+              ? 'bg-blue-500/20'
+              : 'hover:bg-blue-500/15'
+          }`}
+        >
+          <span
+            className={`w-[2px] h-10 rounded-full transition-colors ${
+              resizingPanel === 'right'
+                ? 'bg-blue-600'
+                : 'bg-slate-300/80 group-hover:bg-blue-500'
+            }`}
+          />
         </div>
 
         <InspectorPanel
@@ -1640,9 +2203,15 @@ export default function App() {
           totalRoomAreaSqM={totalRoomAreaSqM}
           hoveredRoomId={hoveredRoomId}
           onHoverRoom={setHoveredRoomId}
+          selectedRoomId={selectedRoomId}
           onSelectRoomRow={handleSelectRoomRow}
           northAngleDeg={northAngleDeg}
           onChangeNorthAngle={handleChangeNorthAngle}
+          activeFloorName={activeFloor.name}
+          roomHvacTags={roomHvacTags}
+          onSetRoomHvac={handleSetRoomHvac}
+          partitionHvacSpans={partitionHvacSpans}
+          widthPx={inspectorWidth}
         />
       </main>
 

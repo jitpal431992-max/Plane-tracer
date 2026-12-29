@@ -8,6 +8,7 @@ import type {
   WallSegment,
 } from '../types/floorplan';
 import {
+  analyzeInnerPartitionHvac,
   computeAreaMeasurementMetrics,
   computeMiteredWallPolygons,
   computeOpeningGeometry,
@@ -17,6 +18,7 @@ import {
   detectClosedRooms,
   distance,
   formatDimension,
+  getPartitionHvacPalette,
   getWallCompassDirection,
   metersToPixels,
   midpoint,
@@ -46,6 +48,8 @@ export function buildDrawingSvg(params: {
   underlayDataUrl?: string | null;
   includeUnderlay: boolean;
   northAngleDeg?: number;
+  roomHvacTags?: Record<string, boolean>;
+  floorName?: string;
 }): string {
   const {
     width,
@@ -60,6 +64,8 @@ export function buildDrawingSvg(params: {
     underlayDataUrl,
     includeUnderlay,
     northAngleDeg = 0,
+    roomHvacTags = {},
+    floorName,
   } = params;
 
   const parts: string[] = [];
@@ -111,6 +117,52 @@ export function buildDrawingSvg(params: {
 
   const rooms = detectClosedRooms(walls, calibration.pxPerMeter);
   const planCenter = computePlanCenter(visibleWalls);
+
+  // Subtle floor title tag (top-left of exported sheet)
+  if (floorName && floorName.trim()) {
+    const safeFloor = escapeXml(floorName.trim());
+    const fw = Math.max(64, floorName.trim().length * 6.8 + 18);
+    parts.push(
+      `<g transform="translate(18, 18)">` +
+        `<rect x="0" y="0" width="${fw.toFixed(1)}" height="22" rx="3" fill="#FFFFFF" fill-opacity="0.92" stroke="#CBD5E1" stroke-width="1" />` +
+        `<text x="${(fw / 2).toFixed(1)}" y="14.5" text-anchor="middle" font-family="Plus Jakarta Sans, sans-serif" font-size="11" font-weight="700" fill="#0F172A">${safeFloor}</text>` +
+        `</g>`
+    );
+  }
+
+  // Subtle HVAC room tints & inner partition neighbor HVAC status overlays
+  if (layers.showHvacOverlay !== false && rooms.length > 0) {
+    for (const room of rooms) {
+      if (!Object.prototype.hasOwnProperty.call(roomHvacTags, room.id)) continue;
+      const isHvac = roomHvacTags[room.id];
+      const poly = room.carpetPolygon.length >= 3 ? room.carpetPolygon : room.polygon;
+      if (poly.length < 3) continue;
+      parts.push(
+        `<polygon points="${toSvgPts(poly)}" fill="${
+          isHvac ? '#10B981' : '#D97706'
+        }" fill-opacity="0.08" />`
+      );
+    }
+
+    if (layers.showInnerWalls) {
+      const partitionSpans = analyzeInnerPartitionHvac(
+        visibleWalls,
+        rooms,
+        roomHvacTags,
+        calibration.pxPerMeter
+      );
+      for (const span of partitionSpans) {
+        if (!span.hasTaggedSide) continue;
+        const palette = getPartitionHvacPalette(span.status);
+        const spanLen = distance(span.start, span.end);
+        if (spanLen < 4) continue;
+        const dashAttr = palette.dashed ? ` stroke-dasharray="7 4"` : '';
+        parts.push(
+          `<line x1="${span.start.x.toFixed(2)}" y1="${span.start.y.toFixed(2)}" x2="${span.end.x.toFixed(2)}" y2="${span.end.y.toFixed(2)}" stroke="${palette.stroke}" stroke-width="3.5"${dashAttr} />`
+        );
+      }
+    }
+  }
 
   // Minimalist rotatable North compass rose at top-right of drawing sheet
   {

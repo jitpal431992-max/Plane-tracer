@@ -6,8 +6,11 @@ import type {
   DirectionBreakdownEntry,
   DrawingTextHint,
   ManualDimension,
+  PartitionHvacSpan,
+  PartitionHvacStatus,
   PlanLabel,
   Point,
+  RoomPartitionHvacNeighbor,
   RoomScheduleRow,
   ScheduleSummaryMetrics,
   SnapResult,
@@ -1382,10 +1385,268 @@ function collectRoomWallAndOpeningMetadata(
   };
 }
 
+export function getPartitionHvacPalette(status: PartitionHvacStatus): {
+  stroke: string;
+  badgeBg: string;
+  badgeBorder: string;
+  badgeText: string;
+  dashed: boolean;
+} {
+  switch (status) {
+    case 'both-yes':
+      return {
+        stroke: '#059669',
+        badgeBg: '#ECFDF5',
+        badgeBorder: '#059669',
+        badgeText: '#065F46',
+        dashed: false,
+      };
+    case 'one-yes-one-no':
+      return {
+        stroke: '#D97706',
+        badgeBg: '#FFFBEB',
+        badgeBorder: '#D97706',
+        badgeText: '#92400E',
+        dashed: true,
+      };
+    case 'one-yes-one-untagged':
+      return {
+        stroke: '#E11D48',
+        badgeBg: '#FFF1F2',
+        badgeBorder: '#E11D48',
+        badgeText: '#9F1239',
+        dashed: true,
+      };
+    case 'both-no':
+      return {
+        stroke: '#64748B',
+        badgeBg: '#F1F5F9',
+        badgeBorder: '#64748B',
+        badgeText: '#334155',
+        dashed: false,
+      };
+    case 'one-no-one-untagged':
+      return {
+        stroke: '#64748B',
+        badgeBg: '#F8FAFC',
+        badgeBorder: '#94A3B8',
+        badgeText: '#475569',
+        dashed: true,
+      };
+    case 'single-room-yes':
+    case 'single-room-no':
+      return {
+        stroke: '#64748B',
+        badgeBg: '#F8FAFC',
+        badgeBorder: '#94A3B8',
+        badgeText: '#475569',
+        dashed: true,
+      };
+    default:
+      return {
+        stroke: '#475569',
+        badgeBg: '#FFFFFF',
+        badgeBorder: '#CBD5E1',
+        badgeText: '#334155',
+        dashed: false,
+      };
+  }
+}
+
+export function getPartitionHvacBadgeLabel(
+  span: PartitionHvacSpan,
+  focusedRoomId?: string | null
+): string {
+  if (!span.hasTaggedSide) return '';
+  if (focusedRoomId && (span.roomAId === focusedRoomId || span.roomBId === focusedRoomId)) {
+    const otherRoomId = span.roomAId === focusedRoomId ? span.roomBId : span.roomAId;
+    const otherHvac = span.roomAId === focusedRoomId ? span.roomBHvac : span.roomAHvac;
+    if (!otherRoomId) return 'Other: Open side';
+    if (otherHvac === true) return 'Other: HVAC Yes';
+    if (otherHvac === false) return 'Other: No HVAC';
+    return 'Other: Untagged';
+  }
+  switch (span.status) {
+    case 'both-yes':
+      return 'Both HVAC: Yes';
+    case 'one-yes-one-no':
+      return 'HVAC: 1 Yes · 1 No';
+    case 'one-yes-one-untagged':
+      return 'HVAC: 1 Yes · 1 Untagged';
+    case 'both-no':
+      return 'Both HVAC: No';
+    case 'one-no-one-untagged':
+      return 'HVAC: 1 No · 1 Untagged';
+    case 'single-room-yes':
+      return 'HVAC: Yes | Open';
+    case 'single-room-no':
+      return 'HVAC: No | Open';
+    default:
+      return '';
+  }
+}
+
+function classifyPartitionHvacStatus(
+  roomAId: string | null,
+  roomBId: string | null,
+  hvacA: boolean | undefined,
+  hvacB: boolean | undefined
+): PartitionHvacStatus {
+  if (roomAId && roomBId) {
+    if (hvacA === true && hvacB === true) return 'both-yes';
+    if ((hvacA === true && hvacB === false) || (hvacA === false && hvacB === true)) {
+      return 'one-yes-one-no';
+    }
+    if (
+      (hvacA === true && hvacB === undefined) ||
+      (hvacA === undefined && hvacB === true)
+    ) {
+      return 'one-yes-one-untagged';
+    }
+    if (hvacA === false && hvacB === false) return 'both-no';
+    if (
+      (hvacA === false && hvacB === undefined) ||
+      (hvacA === undefined && hvacB === false)
+    ) {
+      return 'one-no-one-untagged';
+    }
+    return 'untagged';
+  }
+  const singleHvac = roomAId ? hvacA : roomBId ? hvacB : undefined;
+  if (singleHvac === true) return 'single-room-yes';
+  if (singleHvac === false) return 'single-room-no';
+  return 'untagged';
+}
+
+/**
+ * Splits every inner partition wall at T-junctions/crossings and probes both sides
+ * to report whether the neighboring room sharing that partition has HVAC tagged.
+ */
+export function analyzeInnerPartitionHvac(
+  walls: WallSegment[],
+  rooms: DetectedRoom[],
+  roomHvacTags: Record<string, boolean>,
+  pxPerMeter = 100
+): PartitionHvacSpan[] {
+  if (walls.length === 0 || rooms.length === 0) return [];
+
+  const spans: PartitionHvacSpan[] = [];
+  const snapTolPx = 10;
+
+  for (const w of walls) {
+    if (w.kind !== 'inner') continue;
+    const dx = w.end.x - w.start.x;
+    const dy = w.end.y - w.start.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 4) continue;
+    const lenSq = len * len;
+    const ux = dx / len;
+    const uy = dy / len;
+    const n1 = { x: -uy, y: ux };
+    const n2 = { x: uy, y: -ux };
+
+    // Collect split parameters along this inner partition from T-junctions & intersections
+    const rawTs: number[] = [0, 1];
+    for (const other of walls) {
+      if (other.id === w.id) continue;
+      const inter = segmentIntersection(w.start, w.end, other.start, other.end);
+      if (inter) {
+        const t = ((inter.x - w.start.x) * dx + (inter.y - w.start.y) * dy) / lenSq;
+        if (t > 0.02 && t < 0.98) rawTs.push(t);
+      }
+      for (const ep of [other.start, other.end]) {
+        const proj = closestPointOnSegment(ep, w.start, w.end);
+        if (proj.dist <= snapTolPx && proj.t > 0.02 && proj.t < 0.98) {
+          rawTs.push(proj.t);
+        }
+      }
+    }
+
+    rawTs.sort((a, b) => a - b);
+    const mergedTs: number[] = [rawTs[0]];
+    for (let i = 1; i < rawTs.length; i++) {
+      if (rawTs[i] - mergedTs[mergedTs.length - 1] > 0.025) {
+        mergedTs.push(rawTs[i]);
+      }
+    }
+    if (mergedTs[mergedTs.length - 1] < 0.999) {
+      mergedTs.push(1);
+    }
+
+    const baseProbe = Math.max(
+      8,
+      (pxPerMeter > 0 ? metersToPixels(w.thicknessMeters, pxPerMeter) / 2 : 5) + 5
+    );
+    const findRoomAtProbe = (origin: Point, normal: Point): DetectedRoom | null => {
+      for (const d of [baseProbe, baseProbe + 10, 6]) {
+        const probe = { x: origin.x + normal.x * d, y: origin.y + normal.y * d };
+        const found = rooms.find((r) => pointInPolygon(probe, r.polygon));
+        if (found) return found;
+      }
+      return null;
+    };
+
+    const wallSpans: PartitionHvacSpan[] = [];
+    for (let i = 0; i < mergedTs.length - 1; i++) {
+      const tStart = mergedTs[i];
+      const tEnd = mergedTs[i + 1];
+      if ((tEnd - tStart) * len < 4) continue;
+      const tMid = (tStart + tEnd) / 2;
+      const spanMid = { x: w.start.x + dx * tMid, y: w.start.y + dy * tMid };
+      const rA = findRoomAtProbe(spanMid, n1);
+      const rB = findRoomAtProbe(spanMid, n2);
+      const roomAId = rA?.id ?? null;
+      const roomBId = rB && rB.id !== roomAId ? rB.id : null;
+      const roomAHvac =
+        roomAId && Object.prototype.hasOwnProperty.call(roomHvacTags, roomAId)
+          ? roomHvacTags[roomAId]
+          : undefined;
+      const roomBHvac =
+        roomBId && Object.prototype.hasOwnProperty.call(roomHvacTags, roomBId)
+          ? roomHvacTags[roomBId]
+          : undefined;
+      const status = classifyPartitionHvacStatus(roomAId, roomBId, roomAHvac, roomBHvac);
+      const hasTaggedSide = roomAHvac !== undefined || roomBHvac !== undefined;
+      const start = { x: w.start.x + dx * tStart, y: w.start.y + dy * tStart };
+      const end = { x: w.start.x + dx * tEnd, y: w.start.y + dy * tEnd };
+
+      const prev = wallSpans[wallSpans.length - 1];
+      if (
+        prev &&
+        prev.roomAId === roomAId &&
+        prev.roomBId === roomBId
+      ) {
+        prev.tEnd = tEnd;
+        prev.end = end;
+        prev.midpoint = midpoint(prev.start, end);
+      } else {
+        wallSpans.push({
+          wallId: w.id,
+          tStart,
+          tEnd,
+          start,
+          end,
+          midpoint: spanMid,
+          roomAId,
+          roomBId,
+          roomAHvac,
+          roomBHvac,
+          status,
+          hasTaggedSide,
+        });
+      }
+    }
+
+    spans.push(...wallSpans);
+  }
+
+  return spans;
+}
+
 /**
  * Matches detected closed rooms with any manual or auto labels placed inside them,
- * applies any manual AreaMeasurement overrides linked to a room, and appends any
- * standalone AreaMeasurements so the Room Schedule stays synced.
+ * applies any manual AreaMeasurement overrides linked to a room, attaches HVAC tags
+ * and inner-partition neighbor HVAC status, and appends standalone AreaMeasurements.
  */
 export function buildRoomScheduleRows(
   rooms: DetectedRoom[],
@@ -1396,13 +1657,16 @@ export function buildRoomScheduleRows(
   pxPerMeter = 100,
   walls: WallSegment[] = [],
   openings: WallOpening[] = [],
-  northAngleDeg = 0
+  northAngleDeg = 0,
+  roomHvacTags: Record<string, boolean> = {}
 ): RoomScheduleRow[] {
   const roomIdSet = new Set(rooms.map((r) => r.id));
   const planCenter = computePlanCenter(walls);
   const wallAreaById = computeMiteredWallAreaMap(walls, pxPerMeter);
 
-  const rows: RoomScheduleRow[] = rooms.map((room) => {
+  const labelByRoomId = new Map<string, string>();
+  const matchedByRoomId = new Map<string, PlanLabel | undefined>();
+  for (const room of rooms) {
     const insideManual = labels.find(
       (l) => l.source === 'manual' && pointInPolygon(l.position, room.polygon)
     );
@@ -1410,8 +1674,53 @@ export function buildRoomScheduleRows(
       (l) => l.source === 'auto' && pointInPolygon(l.position, room.polygon)
     );
     const matched = insideManual ?? insideAuto;
+    matchedByRoomId.set(room.id, matched);
+    const override = areaMeasurements.find(
+      (m) => m.targetRoomId === room.id && m.points.length >= 3
+    );
     const baseLabel =
       matched?.text ?? resolveRoomNameFromDrawing(room, drawingHints, []);
+    labelByRoomId.set(room.id, override?.label?.trim() || baseLabel);
+  }
+
+  const partitionSpans = analyzeInnerPartitionHvac(
+    walls,
+    rooms,
+    roomHvacTags,
+    pxPerMeter
+  );
+
+  const getNeighborsForRoom = (roomId: string): RoomPartitionHvacNeighbor[] => {
+    const neighbors: RoomPartitionHvacNeighbor[] = [];
+    const seen = new Set<string>();
+    for (const span of partitionSpans) {
+      if (span.roomAId === roomId || span.roomBId === roomId) {
+        const otherId = span.roomAId === roomId ? span.roomBId : span.roomAId;
+        const otherHvac = span.roomAId === roomId ? span.roomBHvac : span.roomAHvac;
+        const key = `${span.wallId}:${otherId ?? 'open'}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        neighbors.push({
+          wallId: span.wallId,
+          neighborRoomId: otherId,
+          neighborLabel: otherId
+            ? labelByRoomId.get(otherId) ?? otherId
+            : 'Open side',
+          neighborHvac: otherHvac,
+        });
+      }
+    }
+    return neighbors;
+  };
+
+  const rows: RoomScheduleRow[] = rooms.map((room) => {
+    const matched = matchedByRoomId.get(room.id);
+    const baseLabel =
+      matched?.text ?? resolveRoomNameFromDrawing(room, drawingHints, []);
+    const hvac = Object.prototype.hasOwnProperty.call(roomHvacTags, room.id)
+      ? roomHvacTags[room.id]
+      : undefined;
+    const hvacNeighbors = getNeighborsForRoom(room.id);
 
     const meta = collectRoomWallAndOpeningMetadata(
       room,
@@ -1439,6 +1748,8 @@ export function buildRoomScheduleRows(
         areaMetersSq: m.areaMetersSq,
         isMeasuredOverride: true,
         areaMeasurementId: override.id,
+        hvac,
+        hvacNeighbors: hvacNeighbors.length > 0 ? hvacNeighbors : undefined,
         ...meta,
       };
     }
@@ -1454,6 +1765,8 @@ export function buildRoomScheduleRows(
       ),
       areaFormatted: formatArea(room.areaMetersSq, unit),
       areaMetersSq: room.areaMetersSq,
+      hvac,
+      hvacNeighbors: hvacNeighbors.length > 0 ? hvacNeighbors : undefined,
       ...meta,
     };
   });
@@ -1481,6 +1794,10 @@ export function buildRoomScheduleRows(
       suggestedName: label,
     };
 
+    const hvac = Object.prototype.hasOwnProperty.call(roomHvacTags, am.id)
+      ? roomHvacTags[am.id]
+      : undefined;
+
     rows.push({
       room: syntheticRoom,
       label,
@@ -1490,6 +1807,7 @@ export function buildRoomScheduleRows(
       isMeasuredOverride: true,
       areaMeasurementId: am.id,
       isStandaloneArea: true,
+      hvac,
     });
   }
 

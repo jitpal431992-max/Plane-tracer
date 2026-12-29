@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   alignWallToAxis,
+  analyzeInnerPartitionHvac,
   buildRoomScheduleRows,
   clampPointInsidePolygon,
   computeAreaMeasurementMetrics,
@@ -20,6 +21,7 @@ import {
   extractSvgTextHints,
   findWallForOpeningPlacement,
   formatDimension,
+  getPartitionHvacBadgeLabel,
   getWallCompassDirection,
   moveAreaMeasurement,
   moveManualDimension,
@@ -833,4 +835,122 @@ test('manual northAngleDeg rotates compass directions across vectors, schedule b
   assert.ok(svg.includes('W·W'));
 });
 
+test('analyzeInnerPartitionHvac detects neighbor HVAC status on shared inner partitions', () => {
+  const pxPerMeter = 100;
+  // Two side-by-side rooms separated by inner partition at x=300
+  const walls: WallSegment[] = [
+    { id: 'n', start: { x: 0, y: 0 }, end: { x: 600, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'e', start: { x: 600, y: 0 }, end: { x: 600, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 's', start: { x: 600, y: 300 }, end: { x: 0, y: 300 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'w', start: { x: 0, y: 300 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'part', start: { x: 300, y: 0 }, end: { x: 300, y: 300 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+  ];
+  const rooms = detectClosedRooms(walls, pxPerMeter);
+  assert.equal(rooms.length, 2);
+  const leftRoom = rooms.find((r) => r.centroid.x < 300)!;
+  const rightRoom = rooms.find((r) => r.centroid.x > 300)!;
 
+  // Case 1: Only left room tagged HVAC Yes -> right neighbor is Untagged
+  const spans1 = analyzeInnerPartitionHvac(walls, rooms, { [leftRoom.id]: true }, pxPerMeter);
+  assert.equal(spans1.length, 1);
+  assert.equal(spans1[0].status, 'one-yes-one-untagged');
+  assert.equal(spans1[0].hasTaggedSide, true);
+  assert.equal(getPartitionHvacBadgeLabel(spans1[0]), 'HVAC: 1 Yes · 1 Untagged');
+  assert.equal(getPartitionHvacBadgeLabel(spans1[0], leftRoom.id), 'Other: Untagged');
+  assert.equal(getPartitionHvacBadgeLabel(spans1[0], rightRoom.id), 'Other: HVAC Yes');
+
+  // Case 2: Both rooms tagged HVAC Yes
+  const spans2 = analyzeInnerPartitionHvac(
+    walls,
+    rooms,
+    { [leftRoom.id]: true, [rightRoom.id]: true },
+    pxPerMeter
+  );
+  assert.equal(spans2[0].status, 'both-yes');
+  assert.equal(getPartitionHvacBadgeLabel(spans2[0]), 'Both HVAC: Yes');
+  assert.equal(getPartitionHvacBadgeLabel(spans2[0], leftRoom.id), 'Other: HVAC Yes');
+
+  // Case 3: Left room HVAC Yes, Right room HVAC No
+  const tags3 = { [leftRoom.id]: true, [rightRoom.id]: false };
+  const spans3 = analyzeInnerPartitionHvac(walls, rooms, tags3, pxPerMeter);
+  assert.equal(spans3[0].status, 'one-yes-one-no');
+  assert.equal(getPartitionHvacBadgeLabel(spans3[0], leftRoom.id), 'Other: No HVAC');
+  assert.equal(getPartitionHvacBadgeLabel(spans3[0], rightRoom.id), 'Other: HVAC Yes');
+
+  // Schedule rows expose neighbor HVAC metadata
+  const labels: PlanLabel[] = [
+    { id: 'l1', position: leftRoom.centroid, text: 'Office', source: 'manual', kind: 'room' },
+    { id: 'l2', position: rightRoom.centroid, text: 'Storage', source: 'manual', kind: 'room' },
+  ];
+  const rows = buildRoomScheduleRows(rooms, labels, 'm', [], [], pxPerMeter, walls, [], 0, tags3);
+  const officeRow = rows.find((r) => r.label === 'Office')!;
+  assert.equal(officeRow.hvac, true);
+  assert.equal(officeRow.hvacNeighbors?.length, 1);
+  assert.equal(officeRow.hvacNeighbors?.[0].neighborLabel, 'Storage');
+  assert.equal(officeRow.hvacNeighbors?.[0].neighborHvac, false);
+
+  // SVG export includes active floor name & HVAC badges
+  const svg = buildDrawingSvg({
+    width: 800,
+    height: 600,
+    walls,
+    labels,
+    calibration: { isCalibrated: true, pxPerMeter, unit: 'm', locked: true },
+    layers: {
+      showUnderlay: false,
+      underlayOpacity: 0.4,
+      showGrid: false,
+      showOuterWalls: true,
+      showInnerWalls: true,
+      showOpenings: true,
+      showDimensions: true,
+      showRoomLabels: true,
+      showManualLabels: true,
+      showWallThickness: true,
+      showHvacOverlay: true,
+      snapEnabled: true,
+      snapToGrid: false,
+      snapToEndpoints: true,
+      autoWeldCorners: true,
+      orthoLock: true,
+    },
+    includeUnderlay: false,
+    roomHvacTags: tags3,
+    floorName: '1st Floor',
+  });
+  assert.ok(svg.includes('1st Floor'));
+  assert.ok(svg.includes('stroke="#D97706"') || svg.includes('stroke="#EA580C"') || svg.includes('stroke="#059669"'));
+  assert.ok(!svg.includes('HVAC: YES'));
+  assert.ok(!svg.includes('HVAC: NO'));
+  assert.ok(!svg.includes('HVAC: 1 Yes · 1 No'));
+  assert.ok(!svg.includes('Untagged'));
+});
+
+test('analyzeInnerPartitionHvac splits long inner partitions at T-junctions', () => {
+  const pxPerMeter = 100;
+  // Left room spans full height; right side split into top & bottom rooms by horizontal partition
+  const walls: WallSegment[] = [
+    { id: 'n', start: { x: 0, y: 0 }, end: { x: 600, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'e', start: { x: 600, y: 0 }, end: { x: 600, y: 400 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 's', start: { x: 600, y: 400 }, end: { x: 0, y: 400 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'w', start: { x: 0, y: 400 }, end: { x: 0, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'vpart', start: { x: 300, y: 0 }, end: { x: 300, y: 400 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+    { id: 'hpart', start: { x: 300, y: 200 }, end: { x: 600, y: 200 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+  ];
+  const rooms = detectClosedRooms(walls, pxPerMeter);
+  assert.equal(rooms.length, 3);
+  const left = rooms.find((r) => r.centroid.x < 300)!;
+  const topRight = rooms.find((r) => r.centroid.x > 300 && r.centroid.y < 200)!;
+
+  const spans = analyzeInnerPartitionHvac(
+    walls,
+    rooms,
+    { [left.id]: true, [topRight.id]: true },
+    pxPerMeter
+  );
+  const vSpans = spans.filter((s) => s.wallId === 'vpart');
+  assert.equal(vSpans.length, 2);
+  const statuses = new Set(vSpans.map((s) => s.status));
+  assert.ok(statuses.has('both-yes'));
+  assert.ok(statuses.has('one-yes-one-untagged'));
+});

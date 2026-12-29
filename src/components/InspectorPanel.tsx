@@ -27,6 +27,7 @@ import type {
   ManualDimension,
   OpeningDefaults,
   OpeningKind,
+  PartitionHvacSpan,
   PlanLabel,
   Point,
   RoomScheduleRow,
@@ -47,10 +48,13 @@ import {
   distance,
   formatArea,
   formatDimension,
+  getPartitionHvacBadgeLabel,
+  getPartitionHvacPalette,
   getWallCompassDirection,
   metersToUnit,
   normalizeNorthAngle,
   pixelsToMeters,
+  pointInPolygon,
   resolveRoomNameFromDrawing,
   unitToMeters,
 } from '../utils/geometry';
@@ -114,9 +118,15 @@ interface InspectorPanelProps {
   scheduleSummary: ScheduleSummaryMetrics;
   hoveredRoomId: string | null;
   onHoverRoom: (roomId: string | null) => void;
+  selectedRoomId: string | null;
   onSelectRoomRow: (row: RoomScheduleRow) => void;
   northAngleDeg: number;
   onChangeNorthAngle: (deg: number) => void;
+  activeFloorName: string;
+  roomHvacTags: Record<string, boolean>;
+  onSetRoomHvac: (roomId: string, value: boolean | undefined) => void;
+  partitionHvacSpans: PartitionHvacSpan[];
+  widthPx?: number;
 }
 
 const UNITS: UnitType[] = ['m', 'cm', 'mm', 'ft'];
@@ -175,9 +185,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   scheduleSummary,
   hoveredRoomId,
   onHoverRoom,
+  selectedRoomId,
   onSelectRoomRow,
   northAngleDeg,
   onChangeNorthAngle,
+  activeFloorName,
+  roomHvacTags,
+  onSetRoomHvac,
+  partitionHvacSpans,
+  widthPx = 468,
 }) => {
   const formatUnitInput = (meters: number, unit: UnitType) => {
     const val = metersToUnit(meters, unit);
@@ -198,6 +214,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [pointXInput, setPointXInput] = useState('');
   const [pointYInput, setPointYInput] = useState('');
   const [compassDragging, setCompassDragging] = useState(false);
+  const rowRefs = React.useRef<Record<string, HTMLTableRowElement | null>>({});
+
+  useEffect(() => {
+    if (!selectedRoomId) return;
+    const el = rowRefs.current[selectedRoomId];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [selectedRoomId]);
 
   useEffect(() => {
     if (!selectedWall) {
@@ -340,20 +365,27 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
 
   const normalizedNorth = normalizeNorthAngle(northAngleDeg);
 
+  const hvacYesCount = roomScheduleRows.filter((r) => r.hvac === true).length;
+  const hvacNoCount = roomScheduleRows.filter((r) => r.hvac === false).length;
+  const hvacUntaggedCount = roomScheduleRows.filter((r) => r.hvac === undefined).length;
+  const roomNameMap = new Map(roomScheduleRows.map((r) => [r.room.id, r.label]));
+
   return (
     <aside
       aria-label="Properties and calibration inspector"
-      className="w-[424px] bg-white border-l border-slate-200 flex flex-col min-h-0 shrink-0 overflow-y-auto divide-y divide-slate-200"
+      data-testid="inspector-panel"
+      style={{ width: `${widthPx}px` }}
+      className="bg-white border-l border-slate-200 flex flex-col min-h-0 shrink-0 overflow-y-auto divide-y divide-slate-200"
     >
       {/* 1. Persistent Real-Time Room Schedule & Direction-Wise Envelope Breakdown */}
       <section className="p-4 space-y-3" aria-label="Room schedule">
         <div className="flex items-baseline justify-between gap-2">
           <div>
             <h2 className="font-display text-xs font-semibold text-slate-900">
-              Room Schedule
+              Room Schedule · {activeFloorName}
             </h2>
             <p className="text-[11px] text-slate-500">
-              Room-wise carpet, direction-wise outer walls &amp; openings
+              Carpet, direction-wise walls &amp; openings, and HVAC zoning
             </p>
           </div>
           <span
@@ -530,8 +562,11 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <th scope="col" className="text-right font-medium px-1.5 py-1.5 whitespace-nowrap">
                   Windows
                 </th>
-                <th scope="col" className="text-right font-medium px-2 py-1.5 whitespace-nowrap">
+                <th scope="col" className="text-right font-medium px-1.5 py-1.5 whitespace-nowrap">
                   Doors
+                </th>
+                <th scope="col" className="text-center font-medium px-1.5 py-1.5 whitespace-nowrap">
+                  HVAC
                 </th>
               </tr>
             </thead>
@@ -539,7 +574,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               {roomScheduleRows.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={5}
+                    colSpan={6}
                     className="px-2.5 py-3 text-center text-slate-500 leading-relaxed"
                   >
                     Connect walls into closed rooms or use Measure Area (A) to populate the room-wise schedule.
@@ -548,6 +583,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               ) : (
                 roomScheduleRows.map((row) => {
                   const isHovered = hoveredRoomId === row.room.id;
+                  const isSelected = selectedRoomId === row.room.id;
                   const outerDirs = COMPASS_DIRECTIONS.filter(
                     (d) => (row.outerWallAreaByDir?.[d] ?? 0) > 0
                   );
@@ -557,24 +593,38 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   return (
                     <tr
                       key={row.room.id}
+                      ref={(node) => {
+                        rowRefs.current[row.room.id] = node;
+                      }}
                       data-testid={`room-schedule-row-${row.room.id}`}
                       data-measured={row.isMeasuredOverride ? 'true' : 'false'}
                       data-hovered={isHovered ? 'true' : 'false'}
+                      data-selected={isSelected ? 'true' : 'false'}
+                      data-hvac={
+                        row.hvac === true ? 'yes' : row.hvac === false ? 'no' : 'untagged'
+                      }
                       onMouseEnter={() => onHoverRoom(row.room.id)}
                       onMouseLeave={() => onHoverRoom(null)}
                       onClick={() => onSelectRoomRow(row)}
                       className={`transition-colors cursor-pointer align-top ${
-                        isHovered
-                          ? 'bg-blue-100/80 text-blue-950'
+                        isSelected
+                          ? 'bg-blue-100/95 text-blue-950 shadow-[inset_3px_0_0_#2563EB]'
+                          : isHovered
+                          ? 'bg-blue-50/80 text-blue-950'
                           : 'hover:bg-slate-50'
                       }`}
                     >
                       <td
-                        className={`px-2 py-2 font-medium max-w-[110px] ${
-                          isHovered ? 'text-blue-900' : 'text-slate-900'
+                        className={`px-2 py-2 font-medium min-w-[100px] ${
+                          isSelected || isHovered ? 'text-blue-900' : 'text-slate-900'
                         }`}
                       >
-                        <span className="block truncate">{row.label}</span>
+                        <span className="flex items-center gap-1 min-w-0">
+                          {isSelected && (
+                            <Crosshair className="w-3 h-3 text-blue-600 shrink-0" />
+                          )}
+                          <span className="block truncate">{row.label}</span>
+                        </span>
                         <span className="block text-[10px] font-mono tabular-nums font-normal text-slate-500 whitespace-nowrap">
                           {row.dimensionsFormatted}
                         </span>
@@ -583,6 +633,41 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                             Inner {formatArea(row.innerWallAreaSqM, calibration.unit)}
                           </span>
                         ) : null}
+                        {row.hvac !== undefined &&
+                          row.hvacNeighbors &&
+                          row.hvacNeighbors.length > 0 && (
+                            <div
+                              data-testid={`room-hvac-neighbors-${row.room.id}`}
+                              className="mt-1 space-y-0.5"
+                            >
+                              {row.hvacNeighbors.map((n, idx) => {
+                                const colorClass =
+                                  n.neighborHvac === true
+                                    ? 'text-emerald-700'
+                                    : n.neighborHvac === false
+                                    ? 'text-amber-700'
+                                    : n.neighborRoomId
+                                    ? 'text-rose-700'
+                                    : 'text-slate-500';
+                                const statusLabel = n.neighborRoomId
+                                  ? n.neighborHvac === true
+                                    ? 'HVAC Yes'
+                                    : n.neighborHvac === false
+                                    ? 'No HVAC'
+                                    : 'Untagged'
+                                  : 'Open';
+                                return (
+                                  <span
+                                    key={`${n.wallId}-${n.neighborRoomId ?? idx}`}
+                                    className={`block text-[10px] font-mono font-medium leading-tight ${colorClass}`}
+                                  >
+                                    ⇄ {n.neighborLabel}:{' '}
+                                    <span className="whitespace-nowrap">{statusLabel}</span>
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
                         {row.isMeasuredOverride && (
                           <span className="block text-[10px] font-normal text-violet-700">
                             Measured
@@ -632,7 +717,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                      <td className="px-1.5 py-2 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                         {row.doorSummary && row.doorSummary.count > 0 ? (
                           <div>
                             <span className="font-semibold text-slate-900">
@@ -645,6 +730,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         ) : (
                           <span className="text-slate-400">—</span>
                         )}
+                      </td>
+                      <td
+                        className="px-1.5 py-2 text-center whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex rounded border border-slate-200 overflow-hidden bg-white">
+                          <button
+                            type="button"
+                            data-testid={`room-hvac-yes-${row.room.id}`}
+                            aria-pressed={row.hvac === true}
+                            onClick={() =>
+                              onSetRoomHvac(
+                                row.room.id,
+                                row.hvac === true ? undefined : true
+                              )
+                            }
+                            data-tooltip={`Mark ${row.label} as HVAC conditioned (Yes)`}
+                            className={`px-1.5 py-0.5 text-[10px] font-semibold transition-colors cursor-pointer ${
+                              row.hvac === true
+                                ? 'bg-emerald-600 text-white'
+                                : 'text-slate-600 hover:bg-emerald-50 hover:text-emerald-800'
+                            }`}
+                          >
+                            Yes
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`room-hvac-no-${row.room.id}`}
+                            aria-pressed={row.hvac === false}
+                            onClick={() =>
+                              onSetRoomHvac(
+                                row.room.id,
+                                row.hvac === false ? undefined : false
+                              )
+                            }
+                            data-tooltip={`Mark ${row.label} as non-HVAC (No)`}
+                            className={`px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 transition-colors cursor-pointer ${
+                              row.hvac === false
+                                ? 'bg-amber-600 text-white'
+                                : 'text-slate-600 hover:bg-amber-50 hover:text-amber-800'
+                            }`}
+                          >
+                            No
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -670,12 +800,22 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                       )}`
                     : '—'}
                 </td>
-                <td className="px-2 py-1.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                <td className="px-1.5 py-1.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
                   {scheduleSummary.doorCount > 0
                     ? `${scheduleSummary.doorCount}·${formatArea(
                         scheduleSummary.doorAreaSqM,
                         calibration.unit
                       )}`
+                    : '—'}
+                </td>
+                <td
+                  data-testid="room-schedule-hvac-summary"
+                  className="px-1.5 py-1.5 text-center font-mono tabular-nums text-[10px] text-slate-600 whitespace-nowrap"
+                >
+                  {hvacYesCount > 0 || hvacNoCount > 0
+                    ? `${hvacYesCount}Y · ${hvacNoCount}N`
+                    : hvacUntaggedCount > 0
+                    ? 'Untagged'
                     : '—'}
                 </td>
               </tr>
@@ -854,6 +994,103 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </table>
         </div>
       </section>
+
+      {/* Selected Room Card (synced from table row or canvas room click) */}
+      {(() => {
+        if (!selectedRoomId) return null;
+        if (selectedWall || selectedOpening || selectedLabel || selectedDimension || selectedArea) {
+          return null;
+        }
+        const row = roomScheduleRows.find((r) => r.room.id === selectedRoomId);
+        if (!row) return null;
+        return (
+          <section
+            data-testid="selected-room-panel"
+            aria-label="Selected room"
+            className="p-4 space-y-2.5 bg-blue-50/45"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="font-display text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                  <Crosshair className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span className="truncate">{row.label}</span>
+                </h2>
+                <p className="text-[11px] font-mono tabular-nums text-slate-600 mt-0.5">
+                  {row.areaFormatted} · {row.dimensionsFormatted}
+                </p>
+              </div>
+              <div className="inline-flex rounded border border-slate-200 overflow-hidden bg-white shrink-0">
+                <button
+                  type="button"
+                  aria-pressed={row.hvac === true}
+                  onClick={() =>
+                    onSetRoomHvac(row.room.id, row.hvac === true ? undefined : true)
+                  }
+                  data-tooltip={`Mark ${row.label} as HVAC Yes`}
+                  className={`px-2 py-1 text-[11px] font-semibold cursor-pointer ${
+                    row.hvac === true
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-slate-600 hover:bg-emerald-50'
+                  }`}
+                >
+                  Yes
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={row.hvac === false}
+                  onClick={() =>
+                    onSetRoomHvac(row.room.id, row.hvac === false ? undefined : false)
+                  }
+                  data-tooltip={`Mark ${row.label} as HVAC No`}
+                  className={`px-2 py-1 text-[11px] font-semibold border-l border-slate-200 cursor-pointer ${
+                    row.hvac === false
+                      ? 'bg-amber-600 text-white'
+                      : 'text-slate-600 hover:bg-amber-50'
+                  }`}
+                >
+                  No
+                </button>
+              </div>
+            </div>
+
+            {row.hvacNeighbors && row.hvacNeighbors.length > 0 && (
+              <div className="rounded border border-blue-200/80 bg-white p-2 space-y-1">
+                <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Shared Inner Partitions
+                </span>
+                {row.hvacNeighbors.map((n, idx) => {
+                  const statusLabel = n.neighborRoomId
+                    ? n.neighborHvac === true
+                      ? 'HVAC Yes'
+                      : n.neighborHvac === false
+                      ? 'No HVAC'
+                      : 'Untagged'
+                    : 'Open';
+                  const badgeClass =
+                    n.neighborHvac === true
+                      ? 'text-emerald-700'
+                      : n.neighborHvac === false
+                      ? 'text-amber-700'
+                      : n.neighborRoomId
+                      ? 'text-rose-700'
+                      : 'text-slate-500';
+                  return (
+                    <div
+                      key={`${n.wallId}-${n.neighborRoomId ?? idx}`}
+                      className="flex items-center justify-between text-[11px] gap-2"
+                    >
+                      <span className="text-slate-700 truncate">⇄ {n.neighborLabel}</span>
+                      <span className={`font-mono font-semibold whitespace-nowrap ${badgeClass}`}>
+                        {statusLabel}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* 2. Scale & Calibration */}
       <section className="p-4 space-y-3">
@@ -1205,6 +1442,121 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               Drag endpoints to snap · Drag wall to move · Shift+Click to multi-select
             </p>
           </div>
+
+          {selectedWall.kind === 'inner' && (() => {
+            const wallSpans = partitionHvacSpans.filter(
+              (s) => s.wallId === selectedWall.id
+            );
+            if (wallSpans.length === 0) return null;
+            return (
+              <div
+                data-testid="selected-partition-hvac-panel"
+                className="pt-2 border-t border-blue-100 space-y-2"
+              >
+                <div className="text-xs font-medium text-slate-900">
+                  Inner Partition HVAC Status
+                </div>
+                {wallSpans.map((span, idx) => {
+                  const palette = getPartitionHvacPalette(span.status);
+                  const badge = getPartitionHvacBadgeLabel(span);
+                  const sides = [
+                    { id: span.roomAId, hvac: span.roomAHvac, sideLabel: 'Side A' },
+                    { id: span.roomBId, hvac: span.roomBHvac, sideLabel: 'Side B' },
+                  ];
+                  return (
+                    <div
+                      key={`${span.wallId}-${idx}`}
+                      className="rounded-md border border-slate-200 bg-white p-2 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-slate-600">
+                          {wallSpans.length > 1 ? `Span ${idx + 1}` : 'Adjacent Rooms'}
+                        </span>
+                        {badge ? (
+                          <span
+                            className="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border"
+                            style={{
+                              backgroundColor: palette.badgeBg,
+                              borderColor: palette.badgeBorder,
+                              color: palette.badgeText,
+                            }}
+                          >
+                            {badge}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-mono text-slate-400">
+                            Both untagged
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {sides.map((side) => {
+                          if (!side.id) {
+                            return (
+                              <div
+                                key={side.sideLabel}
+                                className="flex items-center justify-between text-[11px] text-slate-400"
+                              >
+                                <span>{side.sideLabel}: Open / unenclosed</span>
+                                <span>—</span>
+                              </div>
+                            );
+                          }
+                          const name = roomNameMap.get(side.id) ?? side.id;
+                          return (
+                            <div
+                              key={side.id}
+                              className="flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <span className="font-medium text-slate-800 truncate">
+                                {name}
+                              </span>
+                              <div className="inline-flex rounded border border-slate-200 overflow-hidden bg-white shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSetRoomHvac(
+                                      side.id!,
+                                      side.hvac === true ? undefined : true
+                                    )
+                                  }
+                                  data-tooltip={`Mark ${name} as HVAC Yes`}
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer ${
+                                    side.hvac === true
+                                      ? 'bg-emerald-600 text-white'
+                                      : 'text-slate-600 hover:bg-emerald-50'
+                                  }`}
+                                >
+                                  Yes
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onSetRoomHvac(
+                                      side.id!,
+                                      side.hvac === false ? undefined : false
+                                    )
+                                  }
+                                  data-tooltip={`Mark ${name} as HVAC No`}
+                                  className={`px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 cursor-pointer ${
+                                    side.hvac === false
+                                      ? 'bg-amber-600 text-white'
+                                      : 'text-slate-600 hover:bg-amber-50'
+                                  }`}
+                                >
+                                  No
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
 
           {/* Wall Point Positioning (Ctrl+Click) */}
           <div className="pt-2 border-t border-blue-100 space-y-2">
@@ -1915,6 +2267,62 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
+
+          {(() => {
+            const matchedRoom = detectedRooms.find((r) =>
+              pointInPolygon(selectedLabel.position, r.polygon)
+            );
+            if (!matchedRoom) return null;
+            const currentHvac = Object.prototype.hasOwnProperty.call(
+              roomHvacTags,
+              matchedRoom.id
+            )
+              ? roomHvacTags[matchedRoom.id]
+              : undefined;
+            return (
+              <div className="pt-2 border-t border-blue-100 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">Room HVAC</span>
+                <div className="inline-flex rounded border border-slate-200 overflow-hidden bg-white">
+                  <button
+                    type="button"
+                    aria-pressed={currentHvac === true}
+                    onClick={() =>
+                      onSetRoomHvac(
+                        matchedRoom.id,
+                        currentHvac === true ? undefined : true
+                      )
+                    }
+                    data-tooltip="Mark this room as HVAC conditioned (Yes)"
+                    className={`px-2.5 py-1 text-xs font-medium cursor-pointer ${
+                      currentHvac === true
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 hover:bg-emerald-50'
+                    }`}
+                  >
+                    Yes
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={currentHvac === false}
+                    onClick={() =>
+                      onSetRoomHvac(
+                        matchedRoom.id,
+                        currentHvac === false ? undefined : false
+                      )
+                    }
+                    data-tooltip="Mark this room as non-HVAC (No)"
+                    className={`px-2.5 py-1 text-xs font-medium border-l border-slate-200 cursor-pointer ${
+                      currentHvac === false
+                        ? 'bg-amber-600 text-white'
+                        : 'text-slate-600 hover:bg-amber-50'
+                    }`}
+                  >
+                    No
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </section>
       )}
 
@@ -2346,6 +2754,16 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               checked={layers.showWallThickness}
               onChange={(e) => onUpdateLayers({ showWallThickness: e.target.checked })}
               className="accent-blue-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+            <span>HVAC zone tints &amp; partitions</span>
+            <input
+              type="checkbox"
+              checked={layers.showHvacOverlay !== false}
+              onChange={(e) => onUpdateLayers({ showHvacOverlay: e.target.checked })}
+              className="accent-emerald-600"
             />
           </label>
 

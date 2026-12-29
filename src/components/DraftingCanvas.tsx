@@ -9,6 +9,7 @@ import type {
   ManualDimension,
   OpeningDefaults,
   OpeningKind,
+  PartitionHvacSpan,
   PlanLabel,
   Point,
   SnapResult,
@@ -30,6 +31,7 @@ import {
   distance,
   findWallForOpeningPlacement,
   formatDimension,
+  getPartitionHvacPalette,
   getWallCompassDirection,
   metersToPixels,
   midpoint,
@@ -53,6 +55,9 @@ interface DraftingCanvasProps {
   detectedRooms: DetectedRoom[];
   hoveredRoomId: string | null;
   onHoverRoom: (roomId: string | null) => void;
+  selectedRoomId: string | null;
+  onSelectRoom: (roomId: string | null) => void;
+  focusRoomNonce: number;
   calibration: CalibrationState;
   layers: LayerSettings;
   onUpdateLayers: (patch: Partial<LayerSettings>) => void;
@@ -127,6 +132,8 @@ interface DraftingCanvasProps {
   onCompleteCalibrationSpan: (pointA: Point, pointB: Point) => void;
   northAngleDeg: number;
   onChangeNorthAngle: (deg: number) => void;
+  roomHvacTags: Record<string, boolean>;
+  partitionHvacSpans: PartitionHvacSpan[];
   fitNonce: number;
 }
 
@@ -142,6 +149,9 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   detectedRooms,
   hoveredRoomId,
   onHoverRoom,
+  selectedRoomId,
+  onSelectRoom,
+  focusRoomNonce,
   calibration,
   layers,
   onUpdateLayers,
@@ -183,6 +193,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   onCompleteCalibrationSpan,
   northAngleDeg,
   onChangeNorthAngle,
+  roomHvacTags,
+  partitionHvacSpans,
   fitNonce,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -258,6 +270,28 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     initialText: string;
   } | null>(null);
   const [labelDraftText, setLabelDraftText] = useState('');
+  const [pulsePhase, setPulsePhase] = useState<number | null>(null);
+  const lastHandledFocusNonceRef = useRef(0);
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const w = Math.round(entry.contentRect.width);
+      const h = Math.round(entry.contentRect.height);
+      setViewportSize((prev) =>
+        prev.width === w && prev.height === h ? prev : { width: w, height: h }
+      );
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Reset in-progress drawing/calibration when switching tools
   useEffect(() => {
@@ -288,6 +322,51 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     onChangePan({ x: nextPanX, y: nextPanY });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fitNonce, underlayWidth, underlayHeight]);
+
+  // Point out room when selected from the Room Schedule table (auto-pan if offscreen + subtle beacon pulse)
+  useEffect(() => {
+    if (!selectedRoomId || focusRoomNonce <= 0) return;
+    if (focusRoomNonce === lastHandledFocusNonceRef.current) return;
+    lastHandledFocusNonceRef.current = focusRoomNonce;
+
+    const room = detectedRooms.find((r) => r.id === selectedRoomId);
+    if (!room) return;
+
+    const container = containerRef.current;
+    if (container) {
+      const rect = container.getBoundingClientRect();
+      const sx = room.centroid.x * zoom + pan.x;
+      const sy = room.centroid.y * zoom + pan.y;
+      const marginX = Math.min(120, rect.width * 0.2);
+      const marginY = Math.min(100, rect.height * 0.2);
+      if (
+        sx < marginX ||
+        sx > rect.width - marginX ||
+        sy < marginY ||
+        sy > rect.height - marginY
+      ) {
+        onChangePan({
+          x: rect.width / 2 - room.centroid.x * zoom,
+          y: rect.height / 2 - room.centroid.y * zoom,
+        });
+      }
+    }
+
+    let rafId = 0;
+    const duration = 1100;
+    const startTime = performance.now();
+    const tick = (now: number) => {
+      const t = (now - startTime) / duration;
+      if (t >= 1) {
+        setPulsePhase(null);
+        return;
+      }
+      setPulsePhase(t);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [detectedRooms, focusRoomNonce, onChangePan, pan.x, pan.y, selectedRoomId, zoom]);
 
   // Keyboard shortcuts for Space pan, Enter close polygon & Esc cancel
   useEffect(() => {
@@ -560,6 +639,29 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       ctx.stroke();
     }
 
+    // Subtle HVAC room zone tints (Yes = emerald, No = amber)
+    if (layers.showHvacOverlay !== false && detectedRooms.length > 0) {
+      for (const room of detectedRooms) {
+        if (!Object.prototype.hasOwnProperty.call(roomHvacTags, room.id)) continue;
+        const isHvac = roomHvacTags[room.id];
+        const poly =
+          room.carpetPolygon.length >= 3 ? room.carpetPolygon : room.polygon;
+        if (poly.length < 3) continue;
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(poly[0].x, poly[0].y);
+        for (let i = 1; i < poly.length; i++) {
+          ctx.lineTo(poly[i].x, poly[i].y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = isHvac
+          ? 'rgba(16, 185, 129, 0.08)'
+          : 'rgba(217, 119, 6, 0.07)';
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
     // Highlight hovered closed room carpet zone (inner wall to inner wall, synced with Room Schedule)
     const hoveredRoom = hoveredRoomId
       ? detectedRooms.find((r) => r.id === hoveredRoomId) ?? null
@@ -569,7 +671,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ? hoveredRoom.carpetPolygon
         : hoveredRoom.polygon
       : null;
-    if (hoveredPoly && hoveredPoly.length >= 3) {
+    if (hoveredPoly && hoveredPoly.length >= 3 && hoveredRoom?.id !== selectedRoomId) {
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(hoveredPoly[0].x, hoveredPoly[0].y);
@@ -577,10 +679,49 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ctx.lineTo(hoveredPoly[i].x, hoveredPoly[i].y);
       }
       ctx.closePath();
-      ctx.fillStyle = 'rgba(37, 99, 235, 0.13)';
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.1)';
       ctx.fill();
-      ctx.strokeStyle = 'rgba(37, 99, 235, 0.78)';
-      ctx.lineWidth = 2 / zoom;
+      ctx.strokeStyle = 'rgba(37, 99, 235, 0.65)';
+      ctx.lineWidth = 1.75 / zoom;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Highlight selected closed room (bidirectional click sync: table <-> drawing)
+    const selectedRoom = selectedRoomId
+      ? detectedRooms.find((r) => r.id === selectedRoomId) ?? null
+      : null;
+    const selectedPoly = selectedRoom
+      ? selectedRoom.carpetPolygon.length >= 3
+        ? selectedRoom.carpetPolygon
+        : selectedRoom.polygon
+      : null;
+    if (selectedPoly && selectedPoly.length >= 3) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(selectedPoly[0].x, selectedPoly[0].y);
+      for (let i = 1; i < selectedPoly.length; i++) {
+        ctx.lineTo(selectedPoly[i].x, selectedPoly[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(37, 99, 235, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = '#2563EB';
+      ctx.lineWidth = 2.6 / zoom;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Crisp pointer beacon ring beneath walls/labels when a room is selected from the table
+    if (selectedRoom && pulsePhase !== null) {
+      const c = selectedRoom.centroid;
+      ctx.save();
+      const ringR = (18 + pulsePhase * 52) / zoom;
+      const alpha = Math.max(0, 1 - pulsePhase) * 0.72;
+      ctx.strokeStyle = `rgba(37, 99, 235, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 3 / zoom;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, ringR, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
@@ -690,6 +831,33 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     }
     if (layers.showOuterWalls) {
       drawMiteredWallList('outer');
+    }
+
+    // Highlight inner partition HVAC neighbor tagging status directly along each partition span
+    if (
+      layers.showHvacOverlay !== false &&
+      layers.showInnerWalls &&
+      partitionHvacSpans.length > 0
+    ) {
+      for (const span of partitionHvacSpans) {
+        if (!span.hasTaggedSide) continue;
+        const palette = getPartitionHvacPalette(span.status);
+        const spanLen = distance(span.start, span.end);
+        if (spanLen < 4) continue;
+
+        ctx.save();
+        ctx.strokeStyle = palette.stroke;
+        ctx.lineWidth = 3.5 / zoom;
+        if (palette.dashed) {
+          ctx.setLineDash([7 / zoom, 4 / zoom]);
+        }
+        ctx.beginPath();
+        ctx.moveTo(span.start.x, span.start.y);
+        ctx.lineTo(span.end.x, span.end.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
     }
 
     // Draw endpoint drag handles for single selected wall (or armed point)
@@ -1055,6 +1223,12 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         (containingRoom
           ? containingRoom.id === hoveredRoom!.id
           : pointInPolygon(lbl.position, hoveredRoom!.polygon));
+      const isRoomSelected =
+        Boolean(selectedRoom) &&
+        (containingRoom
+          ? containingRoom.id === selectedRoom!.id
+          : pointInPolygon(lbl.position, selectedRoom!.polygon));
+      const isHighlighted = isSelected || isRoomHovered || isRoomSelected;
 
       const baseFontSize = (lbl.fontSize ?? 13) / zoom;
       const baseSubSize = 10.5 / zoom;
@@ -1098,19 +1272,17 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ctx.clip();
       }
 
-      ctx.fillStyle =
-        isSelected || isRoomHovered
-          ? 'rgba(219, 234, 254, 0.96)'
-          : 'rgba(255, 255, 255, 0.9)';
-      ctx.strokeStyle =
-        isSelected || isRoomHovered ? '#2563EB' : 'rgba(148, 163, 184, 0.55)';
-      ctx.lineWidth = (isSelected || isRoomHovered ? 1.8 : 1) / zoom;
+      ctx.fillStyle = isHighlighted
+        ? 'rgba(219, 234, 254, 0.96)'
+        : 'rgba(255, 255, 255, 0.9)';
+      ctx.strokeStyle = isHighlighted ? '#2563EB' : 'rgba(148, 163, 184, 0.55)';
+      ctx.lineWidth = (isHighlighted ? 1.8 : 1) / zoom;
       ctx.beginPath();
       ctx.roundRect(drawCenter.x - boxW / 2, topY, boxW, boxH, (4 * scale) / zoom);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = isRoomHovered ? '#1E3A8A' : '#0F172A';
+      ctx.fillStyle = isRoomHovered || isRoomSelected ? '#1E3A8A' : '#0F172A';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", sans-serif`;
@@ -1121,12 +1293,38 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       );
 
       if (lbl.subtext) {
-        ctx.fillStyle = isRoomHovered ? '#1D4ED8' : '#475569';
+        ctx.fillStyle = isRoomHovered || isRoomSelected ? '#1D4ED8' : '#475569';
         ctx.font = `500 ${subSize}px "JetBrains Mono", monospace`;
         ctx.fillText(lbl.subtext, drawCenter.x, drawCenter.y + (8 * scale) / zoom);
       }
 
       ctx.restore();
+    }
+
+    // Subtle centroid anchor pin inside the selected room when no visible room label exists
+    if (selectedRoom) {
+      const hasVisibleLabel = labels.some(
+        (l) =>
+          ((l.source === 'auto' && layers.showRoomLabels) ||
+            (l.source === 'manual' && layers.showManualLabels)) &&
+          pointInPolygon(l.position, selectedRoom.polygon)
+      );
+      if (!hasVisibleLabel) {
+        const c = selectedRoom.centroid;
+        ctx.save();
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.2)';
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, 13 / zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#2563EB';
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2 / zoom;
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, 5.5 / zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // Live wall rubber-band preview
@@ -1721,6 +1919,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     northAngleDeg,
     draggingCompass,
     compassHovered,
+    roomHvacTags,
+    partitionHvacSpans,
+    selectedRoomId,
+    pulsePhase,
+    viewportSize,
   ]);
 
   const hitTestOpening = (worldPt: Point): WallOpening | null => {
@@ -2152,6 +2355,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       // 2. Check openings (doors/windows)
       const hitOp = hitTestOpening(rawWorld);
       if (hitOp) {
+        onSelectRoom(null);
         onSelectDimension(null);
         onSelectArea(null);
         if (e.shiftKey) {
@@ -2185,6 +2389,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       if (!e.shiftKey && activeTool === 'select') {
         const hitDim = hitTestDimension(rawWorld);
         if (hitDim) {
+          onSelectRoom(null);
           onSelectDimension(hitDim.id);
           onSelectArea(null);
           onSelectGroup([], []);
@@ -2204,14 +2409,22 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       if (!e.shiftKey && activeTool === 'select') {
         const hitLbl = hitTestLabel(rawWorld);
         if (hitLbl) {
+          const room =
+            detectedRooms.find((r) => pointInPolygon(hitLbl.position, r.polygon)) ??
+            (hitLbl.kind === 'room' && detectedRooms.length > 0
+              ? detectedRooms.reduce((best, r) =>
+                  distance(hitLbl.position, r.centroid) <
+                  distance(hitLbl.position, best.centroid)
+                    ? r
+                    : best
+                )
+              : undefined);
+          onSelectRoom(room ? room.id : null);
           onSelectLabel(hitLbl.id);
           onSelectDimension(null);
           onSelectArea(null);
           onSelectGroup([], []);
           setDraggingLabelId(hitLbl.id);
-          const room = detectedRooms.find((r) =>
-            pointInPolygon(hitLbl.position, r.polygon)
-          );
           setDraggingLabelRoomId(room ? room.id : null);
           return;
         }
@@ -2220,6 +2433,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       // 4. Check walls (Shift+Click toggles multi-selection; dragging selected wall moves entire selected wall group)
       const hitW = hitTestWall(rawWorld);
       if (hitW) {
+        onSelectRoom(null);
         onSelectDimension(null);
         onSelectArea(null);
         if (e.shiftKey) {
@@ -2259,6 +2473,12 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       if (!e.shiftKey && activeTool === 'select') {
         const hitArea = hitTestArea(rawWorld);
         if (hitArea) {
+          const matchedRoom =
+            (hitArea.targetRoomId
+              ? detectedRooms.find((r) => r.id === hitArea.targetRoomId)
+              : undefined) ??
+            detectedRooms.find((r) => pointInPolygon(rawWorld, r.polygon));
+          onSelectRoom(matchedRoom ? matchedRoom.id : null);
           onSelectArea(hitArea.id);
           onSelectDimension(null);
           onSelectGroup([], []);
@@ -2269,6 +2489,19 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
             downWorld: rawWorld,
             moved: false,
           });
+          return;
+        }
+      }
+
+      // 4c. Clicking inside a closed room selects & points out that room row in the Room Schedule table
+      if (!e.shiftKey && activeTool === 'select' && detectedRooms.length > 0) {
+        const hitRoom = detectedRooms.find((r) => pointInPolygon(rawWorld, r.polygon));
+        if (hitRoom) {
+          onSelectRoom(hitRoom.id);
+          onSelectGroup([], []);
+          onSelectLabel(null);
+          onSelectDimension(null);
+          onSelectArea(null);
           return;
         }
       }
@@ -2284,6 +2517,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       }
 
       if (!e.shiftKey) {
+        onSelectRoom(null);
         onSelectGroup([], []);
         onSelectLabel(null);
         onSelectDimension(null);
@@ -2855,7 +3089,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       ? 'Click anywhere on the plan to place a manual label'
       : activeTool === 'pan'
       ? 'Drag canvas to pan · Scroll to zoom'
-      : 'Click to select · Shift+Click to multi-select walls/openings · Ctrl+Click to position wall points';
+      : 'Click room to sync with table · Shift+Click multi-select · Ctrl+Click move point';
 
   return (
     <div
@@ -2871,8 +3105,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       data-selected-openings={selectedOpeningIds.length}
       data-selected-dimension={selectedDimensionId ?? ''}
       data-selected-area={selectedAreaId ?? ''}
+      data-selected-room={selectedRoomId ?? ''}
       data-active-point={activeWallPoint ? `${activeWallPoint.wallId}:${activeWallPoint.endpoint}` : ''}
       data-calibrated={calibration.isCalibrated ? 'true' : 'false'}
+      data-hvac-tagged-rooms={Object.keys(roomHvacTags).length}
+      data-hvac-partition-spans={partitionHvacSpans.filter((s) => s.hasTaggedSide).length}
       className="relative flex-1 h-full overflow-hidden bg-slate-100 select-none"
     >
       <canvas
@@ -2993,7 +3230,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           {statusText}
         </div>
         {cursorWorld && (
-          <div className="bg-white/95 border border-slate-200 rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-600 shadow-xs">
+          <div className="bg-white/95 border border-slate-200 rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-600 shadow-xs whitespace-nowrap shrink-0">
             {(cursorWorld.x / calibration.pxPerMeter).toFixed(2)}m,{' '}
             {(cursorWorld.y / calibration.pxPerMeter).toFixed(2)}m
           </div>

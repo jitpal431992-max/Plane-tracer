@@ -113,6 +113,39 @@ export interface RoomOpeningSummary {
   directions?: CompassDirection[];
 }
 
+export type PartitionHvacStatus =
+  | 'both-yes'
+  | 'one-yes-one-no'
+  | 'one-yes-one-untagged'
+  | 'both-no'
+  | 'one-no-one-untagged'
+  | 'single-room-yes'
+  | 'single-room-no'
+  | 'untagged';
+
+export interface PartitionHvacSpan {
+  wallId: string;
+  tStart: number;
+  tEnd: number;
+  start: Point;
+  end: Point;
+  midpoint: Point;
+  roomAId: string | null;
+  roomBId: string | null;
+  roomAHvac: boolean | undefined;
+  roomBHvac: boolean | undefined;
+  status: PartitionHvacStatus;
+  /** True when at least one side has an explicit HVAC Yes/No tag */
+  hasTaggedSide: boolean;
+}
+
+export interface RoomPartitionHvacNeighbor {
+  wallId: string;
+  neighborRoomId: string | null;
+  neighborLabel: string;
+  neighborHvac: boolean | undefined;
+}
+
 export interface RoomScheduleRow {
   room: DetectedRoom;
   label: string;
@@ -132,6 +165,10 @@ export interface RoomScheduleRow {
     areaByDir?: Partial<Record<CompassDirection, number>>;
   };
   doorSummary?: RoomOpeningSummary;
+  /** Explicit HVAC tag: true = Yes, false = No, undefined = Not tagged */
+  hvac?: boolean;
+  /** Adjacent rooms sharing an inner partition with this room */
+  hvacNeighbors?: RoomPartitionHvacNeighbor[];
 }
 
 export interface DirectionBreakdownEntry {
@@ -181,6 +218,7 @@ export interface LayerSettings {
   showRoomLabels: boolean;
   showManualLabels: boolean;
   showWallThickness: boolean;
+  showHvacOverlay?: boolean;
   snapEnabled: boolean;
   snapToGrid: boolean;
   snapToEndpoints: boolean;
@@ -216,6 +254,26 @@ export interface AreaMeasurement {
   targetRoomId?: string | null;
 }
 
+export interface FloorPlanLevel {
+  id: string;
+  name: string;
+  walls: WallSegment[];
+  openings: WallOpening[];
+  dimensions: ManualDimension[];
+  areaMeasurements: AreaMeasurement[];
+  labels: PlanLabel[];
+  calibration: CalibrationState;
+  underlayDataUrl: string | null;
+  underlaySize: { width: number; height: number };
+  drawingTextHints: DrawingTextHint[];
+  roomHvacTags: Record<string, boolean>;
+  pdfMeta?: {
+    fileName: string;
+    pageNumber: number;
+    pageCount: number;
+  } | null;
+}
+
 export interface FloorPlanProject {
   walls: WallSegment[];
   openings: WallOpening[];
@@ -226,4 +284,7 @@ export interface FloorPlanProject {
   labelMode: LabelMode;
   layers: LayerSettings;
   northAngleDeg?: number;
+  floors?: FloorPlanLevel[];
+  activeFloorId?: string;
+  roomHvacTags?: Record<string, boolean>;
 }

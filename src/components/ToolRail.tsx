@@ -32,6 +32,7 @@ interface ToolRailProps {
   onResetView: () => void;
   wallLineWeights: WallLineWeights;
   onUpdateWallLineWeights: (patch: Partial<WallLineWeights>) => void;
+  widthPx?: number;
 }
 
 const TOOLS: Array<{
@@ -133,6 +134,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
   onResetView,
   wallLineWeights,
   onUpdateWallLineWeights,
+  widthPx = 208,
 }) => {
   const [outerDraft, setOuterDraft] = React.useState(String(wallLineWeights.outerMm));
   const [innerDraft, setInnerDraft] = React.useState(String(wallLineWeights.innerMm));
@@ -169,9 +171,11 @@ export const ToolRail: React.FC<ToolRailProps> = ({
   return (
     <aside
       aria-label="Drafting tools"
-      className="w-52 bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 select-none"
+      data-testid="tool-rail-panel"
+      style={{ width: `${widthPx}px` }}
+      className="bg-white border-r border-slate-200 flex flex-col justify-between shrink-0 select-none min-h-0"
     >
-      <div className="p-3 space-y-5">
+      <div className="p-3 space-y-5 flex-1 min-h-0 overflow-y-auto">
         <div>
           <h2 className="px-2 pb-2 text-xs font-semibold text-slate-500">
             Drawing Tools

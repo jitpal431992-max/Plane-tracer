@@ -1,5 +1,13 @@
 import React, { useRef } from 'react';
-import { Download, FolderOpen, Sparkles, Tag, Trash2 } from 'lucide-react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FolderOpen,
+  Sparkles,
+  Tag,
+  Trash2,
+} from 'lucide-react';
 
 interface TopBarProps {
   onUploadImage: (file: File) => void;
@@ -9,6 +17,9 @@ interface TopBarProps {
   onOpenExport: () => void;
   hasUnderlay: boolean;
   wallCount: number;
+  isLoadingPdf?: boolean;
+  pdfPageInfo?: { pageNumber: number; pageCount: number } | null;
+  onChangePdfPage?: (pageNumber: number) => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -19,6 +30,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenExport,
   hasUnderlay,
   wallCount,
+  isLoadingPdf = false,
+  pdfPageInfo = null,
+  onChangePdfPage,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -44,20 +58,57 @@ export const TopBar: React.FC<TopBarProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+          accept="image/png,image/jpeg,image/webp,image/svg+xml,application/pdf,.pdf"
           onChange={handleFileChange}
           className="hidden"
-          aria-label="Upload floor plan image"
+          aria-label="Upload floor plan image or PDF"
         />
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          data-tooltip="Import a PNG, JPG, WebP, or SVG floor plan image as a tracing underlay"
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          disabled={isLoadingPdf}
+          data-tooltip="Import a PNG, JPG, WebP, SVG, or PDF floor plan as a tracing underlay"
+          className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 hover:text-slate-900 disabled:opacity-50 disabled:cursor-wait transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <FolderOpen className="w-4 h-4 text-slate-500" />
-          <span>Upload Plan</span>
+          <span>{isLoadingPdf ? 'Loading PDF...' : 'Upload Plan'}</span>
         </button>
+
+        {pdfPageInfo && pdfPageInfo.pageCount > 1 && onChangePdfPage && (
+          <div
+            data-testid="pdf-page-switcher"
+            className="inline-flex items-center gap-1 border border-slate-200 rounded-md px-1 py-0.5 bg-slate-50 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => onChangePdfPage(pdfPageInfo.pageNumber - 1)}
+              disabled={isLoadingPdf || pdfPageInfo.pageNumber <= 1}
+              aria-label="Previous PDF page"
+              data-testid="pdf-prev-page"
+              data-tooltip="Switch to the previous page of the uploaded PDF floor plan"
+              className="p-0.5 text-slate-600 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span
+              data-testid="pdf-page-indicator"
+              className="px-1 text-xs font-mono tabular-nums text-slate-700 whitespace-nowrap"
+            >
+              p.{pdfPageInfo.pageNumber}/{pdfPageInfo.pageCount}
+            </span>
+            <button
+              type="button"
+              onClick={() => onChangePdfPage(pdfPageInfo.pageNumber + 1)}
+              disabled={isLoadingPdf || pdfPageInfo.pageNumber >= pdfPageInfo.pageCount}
+              aria-label="Next PDF page"
+              data-testid="pdf-next-page"
+              data-tooltip="Switch to the next page of the uploaded PDF floor plan"
+              className="p-0.5 text-slate-600 hover:text-slate-900 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         <button
           type="button"
