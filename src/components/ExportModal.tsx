@@ -3,18 +3,22 @@ import { Download, X } from 'lucide-react';
 
 interface ExportModalProps {
   hasUnderlay: boolean;
+  hasStructuralGrid: boolean;
+  defaultIncludeStructuralGrid?: boolean;
   wallCount: number;
   openingCount: number;
   labelCount: number;
-  onExportSvg: (includeUnderlay: boolean) => void;
-  onExportPng: (includeUnderlay: boolean) => void;
-  onExportJpeg: (includeUnderlay: boolean) => void;
-  onExportPdf: (includeUnderlay: boolean) => void;
+  onExportSvg: (includeUnderlay: boolean, includeStructuralGrid: boolean) => void;
+  onExportPng: (includeUnderlay: boolean, includeStructuralGrid: boolean) => void;
+  onExportJpeg: (includeUnderlay: boolean, includeStructuralGrid: boolean) => void;
+  onExportPdf: (includeUnderlay: boolean, includeStructuralGrid: boolean) => void;
   onClose: () => void;
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   hasUnderlay,
+  hasStructuralGrid,
+  defaultIncludeStructuralGrid = true,
   wallCount,
   openingCount,
   labelCount,
@@ -25,6 +29,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClose,
 }) => {
   const [includeUnderlay, setIncludeUnderlay] = useState(false);
+  const [includeStructuralGrid, setIncludeStructuralGrid] = useState(
+    hasStructuralGrid && defaultIncludeStructuralGrid
+  );
 
   return (
     <div
@@ -58,22 +65,45 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             <span className="font-mono tabular-nums font-medium text-slate-900">{labelCount} labels</span>
           </div>
 
-          {hasUnderlay && (
-            <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeUnderlay}
-                onChange={(e) => setIncludeUnderlay(e.target.checked)}
-                className="accent-blue-600 rounded"
-              />
-              <span>Include floor plan underlay image</span>
+          <div className="space-y-2">
+            {hasUnderlay && (
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeUnderlay}
+                  onChange={(e) => setIncludeUnderlay(e.target.checked)}
+                  className="accent-blue-600 rounded"
+                />
+                <span>Include floor plan underlay image</span>
+              </label>
+            )}
+
+            <label
+              className={`flex items-center justify-between gap-2.5 text-sm ${
+                hasStructuralGrid ? 'text-slate-700 cursor-pointer' : 'text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  data-testid="export-include-structural-grid"
+                  disabled={!hasStructuralGrid}
+                  checked={hasStructuralGrid && includeStructuralGrid}
+                  onChange={(e) => setIncludeStructuralGrid(e.target.checked)}
+                  className="accent-blue-600 rounded"
+                />
+                <span>Include structural grid lines &amp; bubbles</span>
+              </span>
+              {!hasStructuralGrid && (
+                <span className="text-[11px] font-mono text-slate-400">No grid</span>
+              )}
             </label>
-          )}
+          </div>
 
           <div className="grid grid-cols-2 gap-3 pt-2">
             <button
               type="button"
-              onClick={() => onExportSvg(includeUnderlay)}
+              onClick={() => onExportSvg(includeUnderlay, hasStructuralGrid && includeStructuralGrid)}
               data-tooltip="Download scalable SVG vector drawing with walls, openings, labels, and compass directions"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
@@ -88,7 +118,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
             <button
               type="button"
-              onClick={() => onExportPng(includeUnderlay)}
+              onClick={() => onExportPng(includeUnderlay, hasStructuralGrid && includeStructuralGrid)}
               data-tooltip="Download lossless high-resolution PNG image of the current floor plan"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
@@ -103,7 +133,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
             <button
               type="button"
-              onClick={() => onExportJpeg(includeUnderlay)}
+              onClick={() => onExportJpeg(includeUnderlay, hasStructuralGrid && includeStructuralGrid)}
               data-tooltip="Download compact JPEG image for fast sharing and previewing"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >
@@ -118,7 +148,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
             <button
               type="button"
-              onClick={() => onExportPdf(includeUnderlay)}
+              onClick={() => onExportPdf(includeUnderlay, hasStructuralGrid && includeStructuralGrid)}
               data-tooltip="Download print-ready A4 PDF sheet with scale summary footer"
               className="flex flex-col items-start p-3.5 border border-slate-200 rounded-md hover:border-blue-600 hover:bg-blue-50/40 transition-colors text-left cursor-pointer"
             >

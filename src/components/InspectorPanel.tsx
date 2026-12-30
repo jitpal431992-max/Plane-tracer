@@ -32,6 +32,7 @@ import type {
   Point,
   RoomScheduleRow,
   ScheduleSummaryMetrics,
+  StructuralGrid,
   ToolMode,
   UnitType,
   WallKind,
@@ -39,6 +40,7 @@ import type {
   WallOpening,
   WallSegment,
 } from '../types/floorplan';
+import { StructuralGridPanel } from './StructuralGridPanel';
 import {
   COMPASS_DIRECTIONS,
   computeAreaMeasurementMetrics,
@@ -123,9 +125,33 @@ interface InspectorPanelProps {
   northAngleDeg: number;
   onChangeNorthAngle: (deg: number) => void;
   activeFloorName: string;
+  floorCount: number;
+  isReferenceFloor: boolean;
+  referenceFloorName: string;
+  referencePxPerMeter: number;
   roomHvacTags: Record<string, boolean>;
   onSetRoomHvac: (roomId: string, value: boolean | undefined) => void;
   partitionHvacSpans: PartitionHvacSpan[];
+  structuralGrid: StructuralGrid;
+  onAutoGenerateStructuralGrid: (spacingMeters: number) => void;
+  onGenerateStructuralGridFromWalls: () => void;
+  onAddGridLine: (axis: 'vertical' | 'horizontal') => void;
+  onRemoveGridLine: (axis: 'vertical' | 'horizontal', lineId: string) => void;
+  onSetGridBaySpacing: (
+    axis: 'vertical' | 'horizontal',
+    bayIndex: number,
+    spacingMeters: number
+  ) => void;
+  onSetGridUniformSpacing: (
+    axis: 'vertical' | 'horizontal',
+    spacingMeters: number
+  ) => void;
+  onClearStructuralGrid: () => void;
+  onOpenAlignGridModal: () => void;
+  onSetAsReferenceFloor: () => void;
+  onSyncAllFloorsToReference: () => void;
+  onSyncFromReferenceFloor: () => void;
+  onJumpToRoomOnFloor: (floorId: string, roomId: string) => void;
   widthPx?: number;
 }
 
@@ -190,9 +216,26 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   northAngleDeg,
   onChangeNorthAngle,
   activeFloorName,
+  floorCount,
+  isReferenceFloor,
+  referenceFloorName,
+  referencePxPerMeter,
   roomHvacTags,
   onSetRoomHvac,
   partitionHvacSpans,
+  structuralGrid,
+  onAutoGenerateStructuralGrid,
+  onGenerateStructuralGridFromWalls,
+  onAddGridLine,
+  onRemoveGridLine,
+  onSetGridBaySpacing,
+  onSetGridUniformSpacing,
+  onClearStructuralGrid,
+  onOpenAlignGridModal,
+  onSetAsReferenceFloor,
+  onSyncAllFloorsToReference,
+  onSyncFromReferenceFloor,
+  onJumpToRoomOnFloor,
   widthPx = 468,
 }) => {
   const formatUnitInput = (meters: number, unit: UnitType) => {
@@ -628,11 +671,100 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         <span className="block text-[10px] font-mono tabular-nums font-normal text-slate-500 whitespace-nowrap">
                           {row.dimensionsFormatted}
                         </span>
+                        {row.gridAddress && (
+                          <span
+                            data-testid={`room-grid-address-${row.room.id}`}
+                            className="block text-[10px] font-mono tabular-nums font-semibold text-blue-700 whitespace-nowrap"
+                          >
+                            Grid {row.gridAddress}
+                          </span>
+                        )}
                         {row.innerWallAreaSqM && row.innerWallAreaSqM > 0 ? (
                           <span className="block text-[10px] font-mono tabular-nums font-normal text-slate-400 whitespace-nowrap">
                             Inner {formatArea(row.innerWallAreaSqM, calibration.unit)}
                           </span>
                         ) : null}
+                        {((row.aboveRooms && row.aboveRooms.length > 0) ||
+                          (row.belowRooms && row.belowRooms.length > 0)) && (
+                          <div
+                            data-testid={`room-cross-floor-links-${row.room.id}`}
+                            className="mt-1 space-y-0.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {row.aboveRooms?.map((link) => {
+                              const hvacText =
+                                link.hvac === true
+                                  ? 'HVAC Yes'
+                                  : link.hvac === false
+                                  ? 'No HVAC'
+                                  : 'Untagged';
+                              const meta = [
+                                link.gridAddress ? `Grid ${link.gridAddress}` : '',
+                                hvacText,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ');
+                              return (
+                                <button
+                                  key={`above-${link.floorId}-${link.roomId}`}
+                                  type="button"
+                                  data-testid={`room-link-above-${row.room.id}-${link.roomId}`}
+                                  onClick={() =>
+                                    onJumpToRoomOnFloor(link.floorId, link.roomId)
+                                  }
+                                  data-tooltip={`Jump to ${link.roomLabel} on ${link.floorName} above (${meta})`}
+                                  className="block w-full text-left text-[10px] font-mono text-indigo-700 hover:text-indigo-950 hover:underline leading-tight cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-1 min-w-0">
+                                    <span className="shrink-0">↑</span>
+                                    <span className="truncate font-medium">
+                                      {link.roomLabel} ({link.floorName})
+                                    </span>
+                                  </span>
+                                  <span className="block pl-3 text-[9.5px] text-slate-600 truncate tabular-nums">
+                                    {meta}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                            {row.belowRooms?.map((link) => {
+                              const hvacText =
+                                link.hvac === true
+                                  ? 'HVAC Yes'
+                                  : link.hvac === false
+                                  ? 'No HVAC'
+                                  : 'Untagged';
+                              const meta = [
+                                link.gridAddress ? `Grid ${link.gridAddress}` : '',
+                                hvacText,
+                              ]
+                                .filter(Boolean)
+                                .join(' · ');
+                              return (
+                                <button
+                                  key={`below-${link.floorId}-${link.roomId}`}
+                                  type="button"
+                                  data-testid={`room-link-below-${row.room.id}-${link.roomId}`}
+                                  onClick={() =>
+                                    onJumpToRoomOnFloor(link.floorId, link.roomId)
+                                  }
+                                  data-tooltip={`Jump to ${link.roomLabel} on ${link.floorName} below (${meta})`}
+                                  className="block w-full text-left text-[10px] font-mono text-teal-700 hover:text-teal-950 hover:underline leading-tight cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-1 min-w-0">
+                                    <span className="shrink-0">↓</span>
+                                    <span className="truncate font-medium">
+                                      {link.roomLabel} ({link.floorName})
+                                    </span>
+                                  </span>
+                                  <span className="block pl-3 text-[9.5px] text-slate-600 truncate tabular-nums">
+                                    {meta}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                         {row.hvac !== undefined &&
                           row.hvacNeighbors &&
                           row.hvacNeighbors.length > 0 && (
@@ -1017,6 +1149,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 </h2>
                 <p className="text-[11px] font-mono tabular-nums text-slate-600 mt-0.5">
                   {row.areaFormatted} · {row.dimensionsFormatted}
+                  {row.gridAddress ? ` · Grid ${row.gridAddress}` : ''}
                 </p>
               </div>
               <div className="inline-flex rounded border border-slate-200 overflow-hidden bg-white shrink-0">
@@ -1084,6 +1217,91 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                         {statusLabel}
                       </span>
                     </div>
+                  );
+                })}
+              </div>
+            )}
+            {((row.aboveRooms && row.aboveRooms.length > 0) ||
+              (row.belowRooms && row.belowRooms.length > 0)) && (
+              <div
+                data-testid="selected-room-vertical-stack"
+                className="rounded border border-blue-200/80 bg-white p-2 space-y-1.5"
+              >
+                <span className="block text-[11px] font-semibold text-slate-700">
+                  Vertical Stack{row.gridAddress ? ` · Grid ${row.gridAddress}` : ''}
+                </span>
+                {row.aboveRooms?.map((link) => {
+                  const hvacText =
+                    link.hvac === true
+                      ? 'HVAC Yes'
+                      : link.hvac === false
+                      ? 'No HVAC'
+                      : 'Untagged';
+                  const hvacColor =
+                    link.hvac === true
+                      ? 'text-emerald-700'
+                      : link.hvac === false
+                      ? 'text-amber-700'
+                      : 'text-slate-500';
+                  return (
+                    <button
+                      key={`sel-above-${link.floorId}-${link.roomId}`}
+                      type="button"
+                      onClick={() => onJumpToRoomOnFloor(link.floorId, link.roomId)}
+                      data-tooltip={`Switch to ${link.floorName} and focus ${link.roomLabel}${
+                        link.gridAddress ? ` (Grid ${link.gridAddress})` : ''
+                      }`}
+                      className="w-full text-left hover:bg-indigo-50/70 rounded px-1.5 py-1 cursor-pointer space-y-0.5"
+                    >
+                      <span className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-indigo-800 font-medium truncate">
+                          ↑ {link.roomLabel} · {link.floorName}
+                        </span>
+                        <span className={`font-mono text-[10px] font-semibold whitespace-nowrap ${hvacColor}`}>
+                          {hvacText}
+                        </span>
+                      </span>
+                      <span className="block pl-3 text-[10px] font-mono tabular-nums text-slate-500 truncate">
+                        {link.gridAddress ? `Grid ${link.gridAddress}` : `${Math.round(link.overlapRatio * 100)}% overlap`}
+                      </span>
+                    </button>
+                  );
+                })}
+                {row.belowRooms?.map((link) => {
+                  const hvacText =
+                    link.hvac === true
+                      ? 'HVAC Yes'
+                      : link.hvac === false
+                      ? 'No HVAC'
+                      : 'Untagged';
+                  const hvacColor =
+                    link.hvac === true
+                      ? 'text-emerald-700'
+                      : link.hvac === false
+                      ? 'text-amber-700'
+                      : 'text-slate-500';
+                  return (
+                    <button
+                      key={`sel-below-${link.floorId}-${link.roomId}`}
+                      type="button"
+                      onClick={() => onJumpToRoomOnFloor(link.floorId, link.roomId)}
+                      data-tooltip={`Switch to ${link.floorName} and focus ${link.roomLabel}${
+                        link.gridAddress ? ` (Grid ${link.gridAddress})` : ''
+                      }`}
+                      className="w-full text-left hover:bg-teal-50/70 rounded px-1.5 py-1 cursor-pointer space-y-0.5"
+                    >
+                      <span className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-teal-800 font-medium truncate">
+                          ↓ {link.roomLabel} · {link.floorName}
+                        </span>
+                        <span className={`font-mono text-[10px] font-semibold whitespace-nowrap ${hvacColor}`}>
+                          {hvacText}
+                        </span>
+                      </span>
+                      <span className="block pl-3 text-[10px] font-mono tabular-nums text-slate-500 truncate">
+                        {link.gridAddress ? `Grid ${link.gridAddress}` : `${Math.round(link.overlapRatio * 100)}% overlap`}
+                      </span>
+                    </button>
                   );
                 })}
               </div>
@@ -2679,7 +2897,31 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       </section>
 
-      {/* 5. Layers & Snapping */}
+      {/* 5. Structural Grid Lines & Cross-Floor Mapping */}
+      <StructuralGridPanel
+        floorName={activeFloorName}
+        floorCount={floorCount}
+        isReferenceFloor={isReferenceFloor}
+        referenceFloorName={referenceFloorName}
+        referencePxPerMeter={referencePxPerMeter}
+        grid={structuralGrid}
+        calibration={calibration}
+        layers={layers}
+        onUpdateLayers={onUpdateLayers}
+        onAutoGenerate={onAutoGenerateStructuralGrid}
+        onGenerateFromWalls={onGenerateStructuralGridFromWalls}
+        onAddLine={onAddGridLine}
+        onRemoveLine={onRemoveGridLine}
+        onSetBaySpacing={onSetGridBaySpacing}
+        onSetUniformSpacing={onSetGridUniformSpacing}
+        onClearGrid={onClearStructuralGrid}
+        onOpenAlignModal={onOpenAlignGridModal}
+        onSetAsReferenceFloor={onSetAsReferenceFloor}
+        onSyncAllFloorsToReference={onSyncAllFloorsToReference}
+        onSyncFromReferenceFloor={onSyncFromReferenceFloor}
+      />
+
+      {/* 6. Layers & Snapping */}
       <section className="p-4 space-y-3">
         <h2 className="font-display text-xs font-semibold text-slate-900">
           Layers & Snapping
@@ -2766,6 +3008,70 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               className="accent-emerald-600"
             />
           </label>
+
+          <div className="space-y-1.5">
+            <label
+              className={`flex items-center justify-between text-xs ${
+                floorCount < 2 ? 'text-slate-400 cursor-not-allowed' : 'text-slate-700 cursor-pointer'
+              }`}
+            >
+              <span>Adjacent floor ghost overlay</span>
+              <input
+                type="checkbox"
+                data-testid="toggle-adjacent-floor-ghost-checkbox"
+                disabled={floorCount < 2}
+                checked={Boolean(layers.showAdjacentFloorGhost && floorCount >= 2)}
+                onChange={(e) =>
+                  onUpdateLayers({ showAdjacentFloorGhost: e.target.checked })
+                }
+                className="accent-indigo-600 disabled:cursor-not-allowed"
+              />
+            </label>
+            {floorCount < 2 ? (
+              <p className="text-[11px] text-slate-400">
+                Add a second floor to preview rooms directly above or below.
+              </p>
+            ) : (
+              layers.showAdjacentFloorGhost && (
+                <div
+                  role="group"
+                  aria-label="Adjacent floor ghost overlay direction"
+                  className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-md"
+                >
+                  {(
+                    [
+                      { id: 'below', label: 'Below' },
+                      { id: 'above', label: 'Above' },
+                      { id: 'both', label: 'Both' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = (layers.adjacentFloorGhostMode ?? 'both') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`adjacent-ghost-mode-${opt.id}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          onUpdateLayers({ adjacentFloorGhostMode: opt.id })
+                        }
+                        data-tooltip={`Show translucent ghost outline for the floor ${
+                          opt.id === 'both' ? 'immediately above and below' : `immediately ${opt.id}`
+                        }`}
+                        className={`flex-1 px-2 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                          active
+                            ? 'bg-white text-slate-900 shadow-2xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )
+            )}
+          </div>
 
           <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
             <span>Drafting grid</span>

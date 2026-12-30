@@ -4,6 +4,7 @@ import type {
   LayerSettings,
   ManualDimension,
   PlanLabel,
+  StructuralGrid,
   WallOpening,
   WallSegment,
 } from '../types/floorplan';
@@ -50,6 +51,8 @@ export function buildDrawingSvg(params: {
   northAngleDeg?: number;
   roomHvacTags?: Record<string, boolean>;
   floorName?: string;
+  structuralGrid?: StructuralGrid;
+  includeStructuralGrid?: boolean;
 }): string {
   const {
     width,
@@ -66,18 +69,81 @@ export function buildDrawingSvg(params: {
     northAngleDeg = 0,
     roomHvacTags = {},
     floorName,
+    structuralGrid,
+    includeStructuralGrid = false,
   } = params;
+
+  const hasExportGrid = Boolean(
+    includeStructuralGrid &&
+      structuralGrid &&
+      (structuralGrid.verticalLines.length > 0 ||
+        structuralGrid.horizontalLines.length > 0)
+  );
+  const sheetDims = getExportSheetDimensions(
+    width,
+    height,
+    structuralGrid,
+    hasExportGrid
+  );
 
   const parts: string[] = [];
   parts.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">`
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${sheetDims.width} ${sheetDims.height}" width="${sheetDims.width}" height="${sheetDims.height}">`
   );
-  parts.push(`<rect width="${width}" height="${height}" fill="#FFFFFF" />`);
+  parts.push(
+    `<rect width="${sheetDims.width}" height="${sheetDims.height}" fill="#FFFFFF" />`
+  );
+
+  if (hasExportGrid) {
+    parts.push(`<g transform="translate(${sheetDims.offsetX}, ${sheetDims.offsetY})">`);
+    parts.push(
+      `<rect x="0" y="0" width="${width}" height="${height}" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1" />`
+    );
+  }
 
   if (includeUnderlay && underlayDataUrl) {
     parts.push(
       `<image href="${underlayDataUrl}" x="0" y="0" width="${width}" height="${height}" opacity="${layers.underlayOpacity}" />`
     );
+  }
+
+  // Optional architectural structural grid lines & callout bubbles
+  if (hasExportGrid && structuralGrid) {
+    const bubbleOffset = 32;
+    const bubbleR = 13;
+    const extTail = 12;
+    const sortedCols = [...structuralGrid.verticalLines].sort(
+      (a, b) => a.positionPx - b.positionPx
+    );
+    const sortedRows = [...structuralGrid.horizontalLines].sort(
+      (a, b) => a.positionPx - b.positionPx
+    );
+    parts.push('<g id="structural-grid">');
+    for (const col of sortedCols) {
+      const x = col.positionPx.toFixed(2);
+      parts.push(
+        `<line x1="${x}" y1="${-(bubbleOffset - bubbleR)}" x2="${x}" y2="${height + extTail}" stroke="#64748B" stroke-width="1" stroke-dasharray="7 4 1.5 4" opacity="0.6" />`
+      );
+      parts.push(
+        `<circle cx="${x}" cy="${-bubbleOffset}" r="${bubbleR}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4" />`
+      );
+      parts.push(
+        `<text x="${x}" y="${-bubbleOffset + 4}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0F172A">${escapeXml(col.label)}</text>`
+      );
+    }
+    for (const row of sortedRows) {
+      const y = row.positionPx.toFixed(2);
+      parts.push(
+        `<line x1="${-(bubbleOffset - bubbleR)}" y1="${y}" x2="${width + extTail}" y2="${y}" stroke="#64748B" stroke-width="1" stroke-dasharray="7 4 1.5 4" opacity="0.6" />`
+      );
+      parts.push(
+        `<circle cx="${-bubbleOffset}" cy="${y}" r="${bubbleR}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4" />`
+      );
+      parts.push(
+        `<text x="${-bubbleOffset}" y="${row.positionPx + 4}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0F172A">${escapeXml(row.label)}</text>`
+      );
+    }
+    parts.push('</g>');
   }
 
   // Render mitered inner partitions then outer walls + outer wall inner cores
@@ -420,8 +486,39 @@ export function buildDrawingSvg(params: {
     );
   }
 
+  if (hasExportGrid) {
+    parts.push('</g>');
+  }
+
   parts.push('</svg>');
   return parts.join('\n');
+}
+
+export function getExportSheetDimensions(
+  width: number,
+  height: number,
+  structuralGrid?: StructuralGrid,
+  includeStructuralGrid = false
+): { width: number; height: number; offsetX: number; offsetY: number } {
+  const hasGrid = Boolean(
+    includeStructuralGrid &&
+      structuralGrid &&
+      (structuralGrid.verticalLines.length > 0 ||
+        structuralGrid.horizontalLines.length > 0)
+  );
+  if (!hasGrid) {
+    return { width, height, offsetX: 0, offsetY: 0 };
+  }
+  const offsetX = 56;
+  const offsetY = 56;
+  const rightPad = 24;
+  const bottomPad = 24;
+  return {
+    width: width + offsetX + rightPad,
+    height: height + offsetY + bottomPad,
+    offsetX,
+    offsetY,
+  };
 }
 
 function sanitizePdfText(text: string): string {

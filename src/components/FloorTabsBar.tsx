@@ -1,5 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Copy, Layers, Pencil, Plus, Trash2, X } from 'lucide-react';
+import {
+  Anchor,
+  ArrowRightLeft,
+  Check,
+  Copy,
+  Grid3X3,
+  Layers,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { FloorPlanLevel } from '../types/floorplan';
 
 const FLOOR_PRESETS = [
@@ -15,21 +27,31 @@ const FLOOR_PRESETS = [
 interface FloorTabsBarProps {
   floors: FloorPlanLevel[];
   activeFloorId: string;
+  referenceFloorId: string;
   onSelectFloor: (floorId: string) => void;
+  onSetReferenceFloor: (floorId: string) => void;
+  onSyncAllToReference: () => void;
   onAddFloor: (name: string) => void;
   onRenameFloor: (floorId: string, nextName: string) => void;
   onDuplicateFloor: (floorId: string) => void;
   onDeleteFloor: (floorId: string) => void;
+  onOpenCopyElements: () => void;
+  onOpenAlignGrid: () => void;
 }
 
 export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
   floors,
   activeFloorId,
+  referenceFloorId,
   onSelectFloor,
+  onSetReferenceFloor,
+  onSyncAllToReference,
   onAddFloor,
   onRenameFloor,
   onDuplicateFloor,
   onDeleteFloor,
+  onOpenCopyElements,
+  onOpenAlignGrid,
 }) => {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -80,6 +102,9 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
   };
 
   const activeFloor = floors.find((f) => f.id === activeFloorId) ?? floors[0];
+  const hasAnyElements = floors.some(
+    (f) => f.walls.length > 0 || f.openings.length > 0
+  );
 
   return (
     <div
@@ -159,13 +184,22 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
                 data-testid={`floor-tab-${floor.id}`}
                 onClick={() => onSelectFloor(floor.id)}
                 onDoubleClick={() => startRename(floor)}
-                data-tooltip={`Switch to ${floor.name} (double-click to rename)`}
+                data-tooltip={`Switch to ${floor.name}${
+                  floor.id === referenceFloorId ? ' · Reference floor for scale & grid' : ''
+                } (double-click to rename)`}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   isActive
                     ? 'bg-white border-slate-300 text-slate-900 font-semibold shadow-2xs'
                     : 'bg-transparent border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
                 }`}
               >
+                {floor.id === referenceFloorId && (
+                  <Anchor
+                    data-testid={`floor-ref-icon-${floor.id}`}
+                    className="w-3 h-3 text-blue-600 shrink-0"
+                    aria-label="Reference floor"
+                  />
+                )}
                 <span>{floor.name}</span>
                 {floor.walls.length > 0 && (
                   <span className="text-[10px] font-mono tabular-nums text-slate-400">
@@ -185,6 +219,69 @@ export const FloorTabsBar: React.FC<FloorTabsBarProps> = ({
 
       {/* Right: Floor Actions */}
       <div className="relative flex items-center gap-1 shrink-0" ref={popoverRef}>
+        {activeFloor && (
+          activeFloor.id === referenceFloorId ? (
+            <button
+              type="button"
+              onClick={onSyncAllToReference}
+              disabled={floors.length < 2}
+              data-testid="sync-all-floors-ref-btn"
+              data-tooltip={
+                floors.length < 2
+                  ? `${activeFloor.name} is the reference floor for scale and grid layout`
+                  : `Push ${activeFloor.name}'s scale, sheet dimensions, and structural grid layout to all other floors`
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50/80 border border-blue-200 hover:bg-blue-100/80 rounded transition-colors whitespace-nowrap disabled:opacity-70 disabled:cursor-default cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3 shrink-0" />
+              <span>{floors.length < 2 ? 'Ref Datum' : 'Sync All to Ref'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onSetReferenceFloor(activeFloor.id)}
+              data-testid="set-reference-floor-btn"
+              data-tooltip={`Use ${activeFloor.name} as the master reference floor for scale, sheet size, and grid layout across all other floors`}
+              className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:text-blue-900 hover:bg-blue-50 border border-slate-200 hover:border-blue-200 bg-white rounded transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Anchor className="w-3 h-3 shrink-0" />
+              <span>Set as Ref</span>
+            </button>
+          )
+        )}
+
+        <button
+          type="button"
+          onClick={onOpenAlignGrid}
+          disabled={floors.length < 2}
+          data-testid="align-floor-grid-btn"
+          data-tooltip={
+            floors.length < 2
+              ? 'Add a second floor first to map and align grid lines across levels'
+              : 'Map numbered and lettered grid lines between floors to align room positions and scale'
+          }
+          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:text-blue-900 hover:bg-blue-50 border border-slate-200 hover:border-blue-200 bg-white rounded transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+        >
+          <Grid3X3 className="w-3.5 h-3.5" />
+          <span>Align Grid</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenCopyElements}
+          disabled={!hasAnyElements}
+          data-testid="copy-floor-elements-btn"
+          data-tooltip={
+            hasAnyElements
+              ? 'Copy outer walls, inner walls, doors, and windows from one floor to another as editable copies'
+              : 'Draw or trace walls first before copying elements between floors'
+          }
+          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:text-blue-900 hover:bg-blue-50 border border-slate-200 hover:border-blue-200 bg-white rounded transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+        >
+          <ArrowRightLeft className="w-3.5 h-3.5" />
+          <span>Copy to Floor</span>
+        </button>
+
         <button
           type="button"
           onClick={() => setAddOpen((prev) => !prev)}

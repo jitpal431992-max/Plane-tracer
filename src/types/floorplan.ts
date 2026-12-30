@@ -146,6 +146,17 @@ export interface RoomPartitionHvacNeighbor {
   neighborHvac: boolean | undefined;
 }
 
+export interface RoomCrossFloorLink {
+  floorId: string;
+  floorName: string;
+  roomId: string;
+  roomLabel: string;
+  gridAddress: string;
+  hvac?: boolean;
+  /** Overlap ratio (0..1) relative to the smaller room footprint in reference space */
+  overlapRatio: number;
+}
+
 export interface RoomScheduleRow {
   room: DetectedRoom;
   label: string;
@@ -169,6 +180,12 @@ export interface RoomScheduleRow {
   hvac?: boolean;
   /** Adjacent rooms sharing an inner partition with this room */
   hvacNeighbors?: RoomPartitionHvacNeighbor[];
+  /** Structural grid address of this room (e.g. "1–2 / A–B") */
+  gridAddress?: string;
+  /** Rooms on the floor immediately above sharing the same grid address / footprint */
+  aboveRooms?: RoomCrossFloorLink[];
+  /** Rooms on the floor immediately below sharing the same grid address / footprint */
+  belowRooms?: RoomCrossFloorLink[];
 }
 
 export interface DirectionBreakdownEntry {
@@ -207,6 +224,25 @@ export interface CalibrationState {
   referenceMeters?: number;
 }
 
+export type AdjacentFloorGhostMode = 'both' | 'below' | 'above';
+
+export interface AdjacentFloorGhostRoom {
+  roomId: string;
+  label: string;
+  polygon: Point[];
+  centroid: Point;
+  gridAddress: string;
+  hvac?: boolean;
+}
+
+export interface AdjacentFloorGhostLayer {
+  direction: 'above' | 'below';
+  floorId: string;
+  floorName: string;
+  walls: WallSegment[];
+  rooms: AdjacentFloorGhostRoom[];
+}
+
 export interface LayerSettings {
   showUnderlay: boolean;
   underlayOpacity: number;
@@ -219,6 +255,10 @@ export interface LayerSettings {
   showManualLabels: boolean;
   showWallThickness: boolean;
   showHvacOverlay?: boolean;
+  showStructuralGrid?: boolean;
+  snapToStructuralGrid?: boolean;
+  showAdjacentFloorGhost?: boolean;
+  adjacentFloorGhostMode?: AdjacentFloorGhostMode;
   snapEnabled: boolean;
   snapToGrid: boolean;
   snapToEndpoints: boolean;
@@ -254,6 +294,23 @@ export interface AreaMeasurement {
   targetRoomId?: string | null;
 }
 
+export interface GridAxisLine {
+  id: string;
+  label: string;
+  /** Position along the perpendicular axis in floor-local canvas pixels */
+  positionPx: number;
+}
+
+export interface StructuralGrid {
+  enabled: boolean;
+  /** Vertical lines labeled with numbers across the top axis (1, 2, 3...) */
+  verticalLines: GridAxisLine[];
+  /** Horizontal lines labeled with letters down the left axis (A, B, C...) */
+  horizontalLines: GridAxisLine[];
+  /** Nominal bay spacing in meters used when auto-generating or adding lines */
+  defaultSpacingMeters: number;
+}
+
 export interface FloorPlanLevel {
   id: string;
   name: string;
@@ -267,6 +324,7 @@ export interface FloorPlanLevel {
   underlaySize: { width: number; height: number };
   drawingTextHints: DrawingTextHint[];
   roomHvacTags: Record<string, boolean>;
+  structuralGrid?: StructuralGrid;
   pdfMeta?: {
     fileName: string;
     pageNumber: number;
@@ -286,5 +344,6 @@ export interface FloorPlanProject {
   northAngleDeg?: number;
   floors?: FloorPlanLevel[];
   activeFloorId?: string;
+  referenceFloorId?: string;
   roomHvacTags?: Record<string, boolean>;
 }

@@ -3002,3 +3002,197 @@ export function rescaleAreaMeasurementsForCalibration(
     })),
   }));
 }
+
+export interface CopyFloorElementsOptions {
+  includeOuterWalls: boolean;
+  includeInnerWalls: boolean;
+  includeDoors: boolean;
+  includeWindows: boolean;
+  mode: 'merge' | 'replace';
+  onlyWallIds?: string[];
+  onlyOpeningIds?: string[];
+  makeId: (prefix: string) => string;
+}
+
+export interface CopyFloorElementsResult {
+  walls: WallSegment[];
+  openings: WallOpening[];
+  copiedOuterWalls: number;
+  copiedInnerWalls: number;
+  copiedDoors: number;
+  copiedWindows: number;
+  skippedOpenings: number;
+}
+
+/**
+ * Copies selected outer walls, inner partitions, doors, and windows from a source floor
+ * into a target floor with brand-new independent IDs and cloned coordinates so every
+ * copied element can be edited independently without affecting the source floor.
+ */
+export function copyFloorElements(
+  source: { walls: WallSegment[]; openings: WallOpening[] },
+  target: { walls: WallSegment[]; openings: WallOpening[] },
+  options: CopyFloorElementsOptions
+): CopyFloorElementsResult {
+  const {
+    includeOuterWalls,
+    includeInnerWalls,
+    includeDoors,
+    includeWindows,
+    mode,
+    onlyWallIds,
+    onlyOpeningIds,
+    makeId,
+  } = options;
+
+  const wallFilterSet = onlyWallIds ? new Set(onlyWallIds) : null;
+  const openingFilterSet = onlyOpeningIds ? new Set(onlyOpeningIds) : null;
+
+  const sourceWallMap = new Map(source.walls.map((w) => [w.id, w]));
+  const wallIdMap = new Map<string, string>();
+  const clonedWalls: WallSegment[] = [];
+  let copiedOuterWalls = 0;
+  let copiedInnerWalls = 0;
+
+  for (const w of source.walls) {
+    if (w.kind === 'outer' && !includeOuterWalls) continue;
+    if (w.kind === 'inner' && !includeInnerWalls) continue;
+    if (wallFilterSet && !wallFilterSet.has(w.id)) continue;
+
+    const newId = makeId('wall');
+    wallIdMap.set(w.id, newId);
+    clonedWalls.push({
+      ...w,
+      id: newId,
+      start: { x: w.start.x, y: w.start.y },
+      end: { x: w.end.x, y: w.end.y },
+    });
+    if (w.kind === 'outer') copiedOuterWalls++;
+    else copiedInnerWalls++;
+  }
+
+  const baseTargetWalls =
+    mode === 'replace'
+      ? target.walls
+          .filter((w) => {
+            if (w.kind === 'outer' && includeOuterWalls) return false;
+            if (w.kind === 'inner' && includeInnerWalls) return false;
+            return true;
+          })
+          .map((w) => ({
+            ...w,
+            start: { x: w.start.x, y: w.start.y },
+            end: { x: w.end.x, y: w.end.y },
+          }))
+      : target.walls.map((w) => ({
+          ...w,
+          start: { x: w.start.x, y: w.start.y },
+          end: { x: w.end.x, y: w.end.y },
+        }));
+
+  const nextWalls = [...baseTargetWalls, ...clonedWalls];
+  const nextWallIds = new Set(nextWalls.map((w) => w.id));
+
+  const baseTargetOpenings = target.openings
+    .filter((op) => {
+      if (!nextWallIds.has(op.wallId)) return false;
+      if (mode === 'replace') {
+        if (op.kind === 'door' && includeDoors) return false;
+        if (op.kind === 'window' && includeWindows) return false;
+      }
+      return true;
+    })
+    .map((op) => ({ ...op }));
+
+  const findCompatibleTargetWall = (
+    srcWall: WallSegment,
+    openingCenter: Point
+  ): { wall: WallSegment; t: number } | null => {
+    const srcDx = srcWall.end.x - srcWall.start.x;
+    const srcDy = srcWall.end.y - srcWall.start.y;
+    const srcLen = Math.hypot(srcDx, srcDy);
+    if (srcLen < 1) return null;
+    const srcUx = srcDx / srcLen;
+    const srcUy = srcDy / srcLen;
+
+    let best: { wall: WallSegment; t: number; dist: number } | null = null;
+    const maxDistPx = 30;
+
+    for (const cand of nextWalls) {
+      if (cand.kind !== srcWall.kind) continue;
+      const cDx = cand.end.x - cand.start.x;
+      const cDy = cand.end.y - cand.start.y;
+      const cLen = Math.hypot(cDx, cDy);
+      if (cLen < 4) continue;
+      const cUx = cDx / cLen;
+      const cUy = cDy / cLen;
+      // Require nearly parallel wall axis
+      if (Math.abs(srcUx * cUx + srcUy * cUy) < 0.94) continue;
+
+      const proj = closestPointOnSegment(openingCenter, cand.start, cand.end);
+      if (proj.dist <= maxDistPx && (!best || proj.dist < best.dist)) {
+        best = { wall: cand, t: Math.max(0.05, Math.min(0.95, proj.t)), dist: proj.dist };
+      }
+    }
+
+    return best ? { wall: best.wall, t: best.t } : null;
+  };
+
+  const clonedOpenings: WallOpening[] = [];
+  let copiedDoors = 0;
+  let copiedWindows = 0;
+  let skippedOpenings = 0;
+
+  for (const op of source.openings) {
+    if (op.kind === 'door' && !includeDoors) continue;
+    if (op.kind === 'window' && !includeWindows) continue;
+    if (openingFilterSet && !openingFilterSet.has(op.id)) continue;
+
+    const remappedWallId = wallIdMap.get(op.wallId);
+    if (remappedWallId) {
+      clonedOpenings.push({
+        ...op,
+        id: makeId(op.kind),
+        wallId: remappedWallId,
+      });
+      if (op.kind === 'door') copiedDoors++;
+      else copiedWindows++;
+      continue;
+    }
+
+    // Fallback when copying openings onto a floor without copying their host wall
+    const srcWall = sourceWallMap.get(op.wallId);
+    if (!srcWall) {
+      skippedOpenings++;
+      continue;
+    }
+    const center = {
+      x: srcWall.start.x + (srcWall.end.x - srcWall.start.x) * op.t,
+      y: srcWall.start.y + (srcWall.end.y - srcWall.start.y) * op.t,
+    };
+    const matched = findCompatibleTargetWall(srcWall, center);
+    if (!matched) {
+      skippedOpenings++;
+      continue;
+    }
+    clonedOpenings.push({
+      ...op,
+      id: makeId(op.kind),
+      wallId: matched.wall.id,
+      t: matched.t,
+    });
+    if (op.kind === 'door') copiedDoors++;
+    else copiedWindows++;
+  }
+
+  return {
+    walls: nextWalls,
+    openings: [...baseTargetOpenings, ...clonedOpenings],
+    copiedOuterWalls,
+    copiedInnerWalls,
+    copiedDoors,
+    copiedWindows,
+    skippedOpenings,
+  };
+}
+

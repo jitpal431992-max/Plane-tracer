@@ -16,6 +16,7 @@ import {
   computeWallGroupSnapDelta,
   computeWallOutwardNormal,
   containLabelBoxInPolygon,
+  copyFloorElements,
   deleteSelectionGroup,
   detectClosedRooms,
   extractSvgTextHints,
@@ -954,3 +955,131 @@ test('analyzeInnerPartitionHvac splits long inner partitions at T-junctions', ()
   assert.ok(statuses.has('both-yes'));
   assert.ok(statuses.has('one-yes-one-untagged'));
 });
+
+test('copyFloorElements clones walls and openings with independent IDs and remapped wallIds', () => {
+  let seq = 0;
+  const makeId = (prefix: string) => `${prefix}-copy-${++seq}`;
+  const sourceWalls: WallSegment[] = [
+    { id: 'w-out-1', start: { x: 0, y: 0 }, end: { x: 400, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 'w-in-1', start: { x: 200, y: 0 }, end: { x: 200, y: 300 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+  ];
+  const sourceOpenings: WallOpening[] = [
+    { id: 'win-1', wallId: 'w-out-1', kind: 'window', t: 0.5, widthMeters: 1.5, heightMeters: 1.2, sillHeightMeters: 0.9, swingSide: 1 },
+    { id: 'door-1', wallId: 'w-in-1', kind: 'door', t: 0.5, widthMeters: 0.9, heightMeters: 2.1, sillHeightMeters: 0, swingSide: 1, doorVariant: 'single' },
+  ];
+
+  const res = copyFloorElements(
+    { walls: sourceWalls, openings: sourceOpenings },
+    { walls: [], openings: [] },
+    {
+      includeOuterWalls: true,
+      includeInnerWalls: true,
+      includeDoors: true,
+      includeWindows: true,
+      mode: 'merge',
+      makeId,
+    }
+  );
+
+  assert.equal(res.copiedOuterWalls, 1);
+  assert.equal(res.copiedInnerWalls, 1);
+  assert.equal(res.copiedDoors, 1);
+  assert.equal(res.copiedWindows, 1);
+  assert.equal(res.skippedOpenings, 0);
+
+  const copiedOuter = res.walls.find((w) => w.kind === 'outer')!;
+  const copiedInner = res.walls.find((w) => w.kind === 'inner')!;
+  assert.notEqual(copiedOuter.id, 'w-out-1');
+  assert.notEqual(copiedInner.id, 'w-in-1');
+
+  const copiedWin = res.openings.find((o) => o.kind === 'window')!;
+  const copiedDoor = res.openings.find((o) => o.kind === 'door')!;
+  assert.notEqual(copiedWin.id, 'win-1');
+  assert.equal(copiedWin.wallId, copiedOuter.id);
+  assert.notEqual(copiedDoor.id, 'door-1');
+  assert.equal(copiedDoor.wallId, copiedInner.id);
+
+  // Mutating copied wall geometry must not affect source floor
+  copiedOuter.end.x = 650;
+  copiedOuter.thicknessMeters = 0.3;
+  assert.equal(sourceWalls[0].end.x, 400);
+  assert.equal(sourceWalls[0].thicknessMeters, 0.24);
+});
+
+test('copyFloorElements supports selective element types and matches existing target walls for openings', () => {
+  let seq = 0;
+  const makeId = (prefix: string) => `${prefix}-sel-${++seq}`;
+  const sourceWalls: WallSegment[] = [
+    { id: 's-out', start: { x: 0, y: 0 }, end: { x: 400, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 's-in', start: { x: 200, y: 0 }, end: { x: 200, y: 300 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+  ];
+  const sourceOpenings: WallOpening[] = [
+    { id: 's-win', wallId: 's-out', kind: 'window', t: 0.4, widthMeters: 1.4, heightMeters: 1.2, sillHeightMeters: 0.9, swingSide: 1 },
+    { id: 's-door', wallId: 's-in', kind: 'door', t: 0.5, widthMeters: 0.9, heightMeters: 2.1, sillHeightMeters: 0, swingSide: 1, doorVariant: 'single' },
+  ];
+  const targetWalls: WallSegment[] = [
+    { id: 't-out', start: { x: 0, y: 6 }, end: { x: 400, y: 6 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+  ];
+
+  // Copy only openings onto target that already has a matching outer wall (no inner wall)
+  const res = copyFloorElements(
+    { walls: sourceWalls, openings: sourceOpenings },
+    { walls: targetWalls, openings: [] },
+    {
+      includeOuterWalls: false,
+      includeInnerWalls: false,
+      includeDoors: true,
+      includeWindows: true,
+      mode: 'merge',
+      makeId,
+    }
+  );
+
+  assert.equal(res.copiedOuterWalls, 0);
+  assert.equal(res.copiedInnerWalls, 0);
+  assert.equal(res.copiedWindows, 1);
+  assert.equal(res.copiedDoors, 0);
+  assert.equal(res.skippedOpenings, 1);
+  assert.equal(res.openings[0].wallId, 't-out');
+});
+
+test('copyFloorElements replace mode removes replaced types and orphaned openings while keeping other types', () => {
+  let seq = 0;
+  const makeId = (prefix: string) => `${prefix}-rep-${++seq}`;
+  const sourceWalls: WallSegment[] = [
+    { id: 's-in', start: { x: 250, y: 0 }, end: { x: 250, y: 300 }, kind: 'inner', thicknessMeters: 0.12, showDimension: true },
+  ];
+  const sourceOpenings: WallOpening[] = [
+    { id: 's-door', wallId: 's-in', kind: 'door', t: 0.5, widthMeters: 0.9, heightMeters: 2.1, sillHeightMeters: 0, swingSide: 1, doorVariant: 'single' },
+  ];
+  const targetWalls: WallSegment[] = [
+    { id: 't-out', start: { x: 0, y: 0 }, end: { x: 500, y: 0 }, kind: 'outer', thicknessMeters: 0.24, showDimension: true },
+    { id: 't-in-old', start: { x: 200, y: 0 }, end: { x: 200, y: 300 }, kind: 'inner', thicknessMeters: 0.11, showDimension: true },
+  ];
+  const targetOpenings: WallOpening[] = [
+    { id: 't-win-keep', wallId: 't-out', kind: 'window', t: 0.3, widthMeters: 1.5, heightMeters: 1.2, sillHeightMeters: 0.9, swingSide: 1 },
+    { id: 't-win-orphan', wallId: 't-in-old', kind: 'window', t: 0.7, widthMeters: 0.6, heightMeters: 0.6, sillHeightMeters: 1.2, swingSide: 1 },
+  ];
+
+  const res = copyFloorElements(
+    { walls: sourceWalls, openings: sourceOpenings },
+    { walls: targetWalls, openings: targetOpenings },
+    {
+      includeOuterWalls: false,
+      includeInnerWalls: true,
+      includeDoors: true,
+      includeWindows: false,
+      mode: 'replace',
+      makeId,
+    }
+  );
+
+  assert.equal(res.walls.length, 2);
+  assert.ok(res.walls.some((w) => w.id === 't-out'));
+  assert.ok(!res.walls.some((w) => w.id === 't-in-old'));
+  assert.ok(res.openings.some((o) => o.id === 't-win-keep'));
+  assert.ok(!res.openings.some((o) => o.id === 't-win-orphan'));
+  assert.equal(res.copiedDoors, 1);
+  assert.equal(res.openings.length, 2);
+});
+

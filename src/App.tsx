@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlignFloorGridModal,
+  type AlignFloorGridRequest,
+  type GridPreviewOverlayState,
+} from './components/AlignFloorGridModal';
 import { CalibrationModal } from './components/CalibrationModal';
+import {
+  CopyFloorElementsModal,
+  type CopyFloorElementsRequest,
+} from './components/CopyFloorElementsModal';
 import { DraftingCanvas } from './components/DraftingCanvas';
 import { ExportModal } from './components/ExportModal';
 import { FloorTabsBar } from './components/FloorTabsBar';
@@ -22,6 +31,7 @@ import type {
   PlanLabel,
   Point,
   RoomScheduleRow,
+  StructuralGrid,
   ToolMode,
   UnitType,
   WallKind,
@@ -33,9 +43,27 @@ import { traceWallsFromImageData } from './utils/autoTrace';
 import {
   buildDrawingSvg,
   buildPdfFromJpeg,
+  getExportSheetDimensions,
   renderSvgToRasterBlob,
   triggerFileDownload,
 } from './utils/exportDrawing';
+import {
+  addGridLine,
+  applyGridAlignmentToFloor,
+  buildAdjacentFloorGhostLayers,
+  cloneStructuralGrid,
+  createEmptyStructuralGrid,
+  enrichRoomScheduleWithCrossFloorLinks,
+  generateGridFromOuterWalls,
+  generateStructuralGrid,
+  hasStructuralGridLines,
+  removeGridLine,
+  resolveReferenceFloor,
+  setGridBaySpacing,
+  setGridUniformSpacing,
+  syncAllFloorsToReference,
+  syncFloorToReference,
+} from './utils/structuralGrid';
 import { isPdfFile, renderPdfBytesToUnderlay } from './utils/pdfImport';
 import {
   alignWallToAxis,
@@ -45,6 +73,7 @@ import {
   computeCalibration,
   computeDimensionMetrics,
   computeScheduleSummary,
+  copyFloorElements,
   deleteSelectionGroup,
   detectClosedRooms,
   distance,
@@ -87,6 +116,8 @@ interface SnapshotState {
   labels: PlanLabel[];
   dimensions: ManualDimension[];
   areaMeasurements: AreaMeasurement[];
+  structuralGrid?: StructuralGrid;
+  calibration?: CalibrationState;
 }
 
 const DEFAULT_CALIBRATION: CalibrationState = {
@@ -108,6 +139,10 @@ const DEFAULT_LAYERS: LayerSettings = {
   showManualLabels: true,
   showWallThickness: true,
   showHvacOverlay: true,
+  showStructuralGrid: true,
+  snapToStructuralGrid: true,
+  showAdjacentFloorGhost: false,
+  adjacentFloorGhostMode: 'both',
   snapEnabled: true,
   snapToGrid: false,
   snapToEndpoints: true,
@@ -127,7 +162,21 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function createEmptyFloor(id: string, name: string, unit: UnitType = 'm'): FloorPlanLevel {
+function cloneCalibration(cal: CalibrationState): CalibrationState {
+  return {
+    ...cal,
+    referenceStart: cal.referenceStart ? { ...cal.referenceStart } : undefined,
+    referenceEnd: cal.referenceEnd ? { ...cal.referenceEnd } : undefined,
+  };
+}
+
+function createEmptyFloor(
+  id: string,
+  name: string,
+  unit: UnitType = 'm',
+  calibration?: CalibrationState,
+  underlaySize?: { width: number; height: number }
+): FloorPlanLevel {
   return {
     id,
     name,
@@ -136,11 +185,16 @@ function createEmptyFloor(id: string, name: string, unit: UnitType = 'm'): Floor
     dimensions: [],
     areaMeasurements: [],
     labels: [],
-    calibration: { ...DEFAULT_CALIBRATION, unit },
+    calibration: calibration
+      ? cloneCalibration(calibration)
+      : { ...DEFAULT_CALIBRATION, unit },
     underlayDataUrl: null,
-    underlaySize: { ...DEFAULT_SHEET_SIZE },
+    underlaySize: underlaySize
+      ? { width: underlaySize.width, height: underlaySize.height }
+      : { ...DEFAULT_SHEET_SIZE },
     drawingTextHints: [],
     roomHvacTags: {},
+    structuralGrid: createEmptyStructuralGrid(),
     pdfMeta: null,
   };
 }
@@ -154,6 +208,7 @@ const INITIAL_FLOOR = createEmptyFloor('floor-1', 'Ground Floor');
 export default function App() {
   const [floors, setFloors] = useState<FloorPlanLevel[]>([INITIAL_FLOOR]);
   const [activeFloorId, setActiveFloorId] = useState<string>(INITIAL_FLOOR.id);
+  const [referenceFloorId, setReferenceFloorId] = useState<string>(INITIAL_FLOOR.id);
   const pdfBytesByFloorRef = useRef<Map<string, ArrayBuffer>>(new Map());
   const hasHydratedRef = useRef(false);
 
@@ -168,6 +223,9 @@ export default function App() {
   } | null>(null);
   const [isLoadingPdf, setIsLoadingPdf] = useState(false);
   const [roomHvacTags, setRoomHvacTags] = useState<Record<string, boolean>>({});
+  const [structuralGrid, setStructuralGrid] = useState<StructuralGrid>(
+    createEmptyStructuralGrid()
+  );
 
   const [walls, setWalls] = useState<WallSegment[]>([]);
   const [openings, setOpenings] = useState<WallOpening[]>([]);
@@ -307,6 +365,10 @@ export default function App() {
     pointB: Point;
   } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [copyFloorOpen, setCopyFloorOpen] = useState(false);
+  const [alignGridOpen, setAlignGridOpen] = useState(false);
+  const [gridPreviewOverlay, setGridPreviewOverlay] =
+    useState<GridPreviewOverlayState | null>(null);
 
   // Toast feedback banner
   const [notice, setNotice] = useState<string | null>(null);
@@ -375,13 +437,17 @@ export default function App() {
               drawingTextHints: Array.isArray(f.drawingTextHints) ? f.drawingTextHints : [],
               roomHvacTags:
                 f.roomHvacTags && typeof f.roomHvacTags === 'object' ? f.roomHvacTags : {},
+              structuralGrid: cloneStructuralGrid(f.structuralGrid),
               pdfMeta: f.pdfMeta ?? null,
             })
           );
           const target =
             loadedFloors.find((f) => f.id === parsed.activeFloorId) ?? loadedFloors[0];
+          const refTarget =
+            loadedFloors.find((f) => f.id === parsed.referenceFloorId) ?? loadedFloors[0];
           setFloors(loadedFloors);
           setActiveFloorId(target.id);
+          setReferenceFloorId(refTarget.id);
           setWalls(target.walls);
           setOpenings(target.openings);
           setDimensions(target.dimensions);
@@ -392,6 +458,7 @@ export default function App() {
           setUnderlaySize(target.underlaySize);
           setDrawingTextHints(target.drawingTextHints);
           setRoomHvacTags(target.roomHvacTags);
+          setStructuralGrid(cloneStructuralGrid(target.structuralGrid));
           setPdfMeta(target.pdfMeta ?? null);
         } else {
           // Legacy single-floor migration
@@ -454,6 +521,7 @@ export default function App() {
               underlaySize,
               drawingTextHints,
               roomHvacTags,
+              structuralGrid,
               pdfMeta,
             }
           : f
@@ -469,6 +537,7 @@ export default function App() {
       openings,
       pdfMeta,
       roomHvacTags,
+      structuralGrid,
       underlayDataUrl,
       underlaySize,
       walls,
@@ -480,6 +549,11 @@ export default function App() {
     [activeFloorId, liveFloors]
   );
 
+  const referenceFloor = useMemo(
+    () => resolveReferenceFloor(liveFloors, referenceFloorId) ?? liveFloors[0],
+    [liveFloors, referenceFloorId]
+  );
+
   // Persist project state cleanly
   useEffect(() => {
     if (!hasHydratedRef.current) return;
@@ -487,6 +561,7 @@ export default function App() {
       const payload = {
         floors: liveFloors,
         activeFloorId,
+        referenceFloorId: referenceFloor.id,
         walls,
         openings,
         dimensions,
@@ -521,6 +596,7 @@ export default function App() {
     northAngleDeg,
     openingDefaults,
     openings,
+    referenceFloor.id,
     roomHvacTags,
     underlayDataUrl,
     wallLineWeights,
@@ -563,7 +639,15 @@ export default function App() {
     if (past.length === 0) return;
     const prev = past[past.length - 1];
     setFuture((f) => [
-      { walls, openings, labels, dimensions, areaMeasurements },
+      {
+        walls,
+        openings,
+        labels,
+        dimensions,
+        areaMeasurements,
+        structuralGrid: cloneStructuralGrid(structuralGrid),
+        calibration: cloneCalibration(calibration),
+      },
       ...f,
     ]);
     setPast((p) => p.slice(0, -1));
@@ -572,15 +656,35 @@ export default function App() {
     setLabels(prev.labels);
     setDimensions(prev.dimensions ?? []);
     setAreaMeasurements(prev.areaMeasurements ?? []);
+    if (prev.structuralGrid) setStructuralGrid(cloneStructuralGrid(prev.structuralGrid));
+    if (prev.calibration) setCalibration(cloneCalibration(prev.calibration));
     clearAllSelections();
-  }, [past, walls, openings, labels, dimensions, areaMeasurements, clearAllSelections]);
+  }, [
+    past,
+    walls,
+    openings,
+    labels,
+    dimensions,
+    areaMeasurements,
+    structuralGrid,
+    calibration,
+    clearAllSelections,
+  ]);
 
   const handleRedo = useCallback(() => {
     if (future.length === 0) return;
     const next = future[0];
     setPast((p) => [
       ...p,
-      { walls, openings, labels, dimensions, areaMeasurements },
+      {
+        walls,
+        openings,
+        labels,
+        dimensions,
+        areaMeasurements,
+        structuralGrid: cloneStructuralGrid(structuralGrid),
+        calibration: cloneCalibration(calibration),
+      },
     ]);
     setFuture((f) => f.slice(1));
     setWalls(next.walls);
@@ -588,8 +692,20 @@ export default function App() {
     setLabels(next.labels);
     setDimensions(next.dimensions ?? []);
     setAreaMeasurements(next.areaMeasurements ?? []);
+    if (next.structuralGrid) setStructuralGrid(cloneStructuralGrid(next.structuralGrid));
+    if (next.calibration) setCalibration(cloneCalibration(next.calibration));
     clearAllSelections();
-  }, [future, walls, openings, labels, dimensions, areaMeasurements, clearAllSelections]);
+  }, [
+    future,
+    walls,
+    openings,
+    labels,
+    dimensions,
+    areaMeasurements,
+    structuralGrid,
+    calibration,
+    clearAllSelections,
+  ]);
 
   // Real-time closed room detection (carpet area) & room-wise schedule
   const detectedRooms = useMemo(
@@ -608,7 +724,7 @@ export default function App() {
     [walls, detectedRooms, roomHvacTags, calibration.pxPerMeter]
   );
 
-  const roomScheduleRows = useMemo(
+  const baseRoomScheduleRows = useMemo(
     () =>
       buildRoomScheduleRows(
         detectedRooms,
@@ -634,6 +750,17 @@ export default function App() {
       northAngleDeg,
       roomHvacTags,
     ]
+  );
+
+  const roomScheduleRows = useMemo(
+    () =>
+      enrichRoomScheduleWithCrossFloorLinks(
+        baseRoomScheduleRows,
+        activeFloor,
+        liveFloors,
+        referenceFloor.id
+      ),
+    [activeFloor, baseRoomScheduleRows, liveFloors, referenceFloor.id]
   );
 
   const scheduleSummary = useMemo(
@@ -1682,25 +1809,28 @@ export default function App() {
   };
 
   const applyFloorToActiveState = useCallback(
-    (target: FloorPlanLevel) => {
+    (target: FloorPlanLevel, options?: { preserveViewport?: boolean }) => {
       setActiveFloorId(target.id);
       setWalls(target.walls);
       setOpenings(target.openings);
       setDimensions(target.dimensions);
       setAreaMeasurements(target.areaMeasurements);
       setLabels(target.labels);
-      setCalibration(target.calibration);
+      setCalibration(cloneCalibration(target.calibration));
       setUnderlayDataUrl(target.underlayDataUrl);
-      setUnderlaySize(target.underlaySize);
+      setUnderlaySize({ width: target.underlaySize.width, height: target.underlaySize.height });
       setDrawingTextHints(target.drawingTextHints);
       setRoomHvacTags(target.roomHvacTags ?? {});
+      setStructuralGrid(cloneStructuralGrid(target.structuralGrid));
       setPdfMeta(target.pdfMeta ?? null);
       pdfBytesRef.current = pdfBytesByFloorRef.current.get(target.id) ?? null;
       setPast([]);
       setFuture([]);
       clearAllSelections();
       setHoveredRoomId(null);
-      setFitNonce((n) => n + 1);
+      if (!options?.preserveViewport) {
+        setFitNonce((n) => n + 1);
+      }
     },
     [clearAllSelections]
   );
@@ -1710,21 +1840,37 @@ export default function App() {
       if (targetFloorId === activeFloorId) return;
       const target = liveFloors.find((f) => f.id === targetFloorId);
       if (!target) return;
+      const sameSheetSize =
+        target.underlaySize.width === underlaySize.width &&
+        target.underlaySize.height === underlaySize.height;
       setFloors(liveFloors);
-      applyFloorToActiveState(target);
+      applyFloorToActiveState(target, { preserveViewport: sameSheetSize });
       showNotice(`Switched to ${target.name}`);
     },
-    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice]
+    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice, underlaySize]
   );
 
   const handleAddFloor = useCallback(
     (name: string) => {
-      const nextFloor = createEmptyFloor(makeId('floor'), name, calibration.unit);
+      const datum = referenceFloor ?? activeFloor;
+      const nextFloor: FloorPlanLevel = {
+        ...createEmptyFloor(
+          makeId('floor'),
+          name,
+          datum.calibration.unit,
+          datum.calibration,
+          datum.underlaySize
+        ),
+        structuralGrid: cloneStructuralGrid(datum.structuralGrid),
+      };
       setFloors([...liveFloors, nextFloor]);
-      applyFloorToActiveState(nextFloor);
-      showNotice(`Added floor: ${name}`);
+      const sameSheetSize =
+        nextFloor.underlaySize.width === underlaySize.width &&
+        nextFloor.underlaySize.height === underlaySize.height;
+      applyFloorToActiveState(nextFloor, { preserveViewport: sameSheetSize });
+      showNotice(`Added ${name} (scale & grid synced from ${datum.name})`);
     },
-    [applyFloorToActiveState, calibration.unit, liveFloors, showNotice]
+    [activeFloor, applyFloorToActiveState, liveFloors, referenceFloor, showNotice, underlaySize]
   );
 
   const handleRenameFloor = useCallback(
@@ -1762,13 +1908,14 @@ export default function App() {
           points: a.points.map((p) => ({ ...p })),
         })),
         labels: source.labels.map((l) => ({ ...l, position: { ...l.position } })),
-        calibration: { ...source.calibration },
-        underlaySize: { ...source.underlaySize },
+        calibration: cloneCalibration(source.calibration),
+        underlaySize: { width: source.underlaySize.width, height: source.underlaySize.height },
         drawingTextHints: source.drawingTextHints.map((h) => ({
           ...h,
           position: { ...h.position },
         })),
         roomHvacTags: { ...source.roomHvacTags },
+        structuralGrid: cloneStructuralGrid(source.structuralGrid),
         pdfMeta: source.pdfMeta ? { ...source.pdfMeta } : null,
       };
       const sourceBytes = pdfBytesByFloorRef.current.get(source.id);
@@ -1776,10 +1923,12 @@ export default function App() {
         pdfBytesByFloorRef.current.set(newId, sourceBytes);
       }
       setFloors([...liveFloors, copy]);
-      applyFloorToActiveState(copy);
+      applyFloorToActiveState(copy, {
+        preserveViewport: source.id === activeFloorId,
+      });
       showNotice(`Duplicated ${source.name}`);
     },
-    [applyFloorToActiveState, liveFloors, showNotice]
+    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice]
   );
 
   const handleDeleteFloor = useCallback(
@@ -1791,13 +1940,148 @@ export default function App() {
       const remaining = liveFloors.filter((f) => f.id !== floorId);
       pdfBytesByFloorRef.current.delete(floorId);
       setFloors(remaining);
+      if (floorId === referenceFloorId) {
+        setReferenceFloorId(remaining[0].id);
+      }
       if (floorId === activeFloorId) {
         const nextTarget = remaining[Math.max(0, idx - 1)];
         applyFloorToActiveState(nextTarget);
       }
       showNotice(`Deleted floor: ${removed.name}`);
     },
-    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice]
+    [activeFloorId, applyFloorToActiveState, liveFloors, referenceFloorId, showNotice]
+  );
+
+  const handleCopyFloorElements = useCallback(
+    (req: CopyFloorElementsRequest) => {
+      const source = liveFloors.find((f) => f.id === req.sourceFloorId);
+      if (!source) return;
+
+      let nextFloors = liveFloors.map((f) => f);
+      const targetIds = req.targetFloorIds.filter((id) => id !== source.id);
+      let createdFloorId: string | null = null;
+
+      const shouldMatchScaleAndCanvas = req.matchScaleAndCanvas !== false;
+
+      if (req.newFloorName) {
+        const newFloorId = makeId('floor');
+        const newFloor = createEmptyFloor(
+          newFloorId,
+          req.newFloorName,
+          source.calibration.unit,
+          shouldMatchScaleAndCanvas ? source.calibration : undefined,
+          shouldMatchScaleAndCanvas ? source.underlaySize : undefined
+        );
+        nextFloors = [...nextFloors, newFloor];
+        targetIds.push(newFloorId);
+        createdFloorId = newFloorId;
+      }
+
+      if (targetIds.length === 0) {
+        setCopyFloorOpen(false);
+        return;
+      }
+
+      const targetIdSet = new Set(targetIds);
+      let totalOuter = 0;
+      let totalInner = 0;
+      let totalDoors = 0;
+      let totalWindows = 0;
+      let totalSkipped = 0;
+
+      nextFloors = nextFloors.map((target) => {
+        if (!targetIdSet.has(target.id)) return target;
+        const result = copyFloorElements(source, target, {
+          includeOuterWalls: req.includeOuterWalls,
+          includeInnerWalls: req.includeInnerWalls,
+          includeDoors: req.includeDoors,
+          includeWindows: req.includeWindows,
+          mode: req.mode,
+          onlyWallIds: req.onlySelected ? selectedWallIds : undefined,
+          onlyOpeningIds: req.onlySelected ? selectedOpeningIds : undefined,
+          makeId,
+        });
+        totalOuter += result.copiedOuterWalls;
+        totalInner += result.copiedInnerWalls;
+        totalDoors += result.copiedDoors;
+        totalWindows += result.copiedWindows;
+        totalSkipped += result.skippedOpenings;
+
+        return {
+          ...target,
+          walls: result.walls,
+          openings: result.openings,
+          calibration: shouldMatchScaleAndCanvas
+            ? cloneCalibration(source.calibration)
+            : target.calibration,
+          underlaySize: shouldMatchScaleAndCanvas
+            ? { width: source.underlaySize.width, height: source.underlaySize.height }
+            : target.underlaySize,
+          structuralGrid:
+            shouldMatchScaleAndCanvas && hasStructuralGridLines(source.structuralGrid)
+              ? cloneStructuralGrid(source.structuralGrid)
+              : target.structuralGrid,
+        };
+      });
+
+      setFloors(nextFloors);
+
+      if (targetIdSet.has(activeFloorId)) {
+        const activeUpdated = nextFloors.find((f) => f.id === activeFloorId);
+        if (activeUpdated) {
+          if (shouldMatchScaleAndCanvas) {
+            setCalibration(cloneCalibration(activeUpdated.calibration));
+            setUnderlaySize({
+              width: activeUpdated.underlaySize.width,
+              height: activeUpdated.underlaySize.height,
+            });
+          }
+          commitHistory(activeUpdated.walls, labels, activeUpdated.openings);
+        }
+      }
+
+      const preferredTargetId = createdFloorId ?? targetIds[0];
+      if (req.switchToTarget && preferredTargetId && preferredTargetId !== activeFloorId) {
+        const nextActive = nextFloors.find((f) => f.id === preferredTargetId);
+        if (nextActive) {
+          const sameViewportSheet =
+            nextActive.underlaySize.width === underlaySize.width &&
+            nextActive.underlaySize.height === underlaySize.height;
+          applyFloorToActiveState(nextActive, {
+            preserveViewport: shouldMatchScaleAndCanvas && sameViewportSheet,
+          });
+        }
+      }
+
+      setCopyFloorOpen(false);
+
+      const parts: string[] = [];
+      if (totalOuter > 0) parts.push(`${totalOuter} outer`);
+      if (totalInner > 0) parts.push(`${totalInner} inner`);
+      if (totalDoors > 0) parts.push(`${totalDoors} door${totalDoors === 1 ? '' : 's'}`);
+      if (totalWindows > 0) parts.push(`${totalWindows} window${totalWindows === 1 ? '' : 's'}`);
+      const targetLabel =
+        targetIds.length === 1
+          ? nextFloors.find((f) => f.id === targetIds[0])?.name ?? 'target floor'
+          : `${targetIds.length} floors`;
+      const summary = parts.length > 0 ? parts.join(', ') : '0 elements';
+      const skipNote =
+        totalSkipped > 0
+          ? ` (${totalSkipped} opening${totalSkipped === 1 ? '' : 's'} skipped — no matching host wall)`
+          : '';
+      showNotice(`Copied ${summary} to ${targetLabel}${skipNote}`);
+    },
+    [
+      activeFloorId,
+      applyFloorToActiveState,
+      commitHistory,
+      labels,
+      liveFloors,
+      selectedOpeningIds,
+      selectedWallIds,
+      showNotice,
+      underlaySize,
+    ]
   );
 
   const handleSetRoomHvac = useCallback(
@@ -1857,9 +2141,335 @@ export default function App() {
     setNorthAngleDeg(normalizeNorthAngle(deg));
   }, []);
 
+  // Structural grid management & cross-floor alignment handlers
+  const handleAutoGenerateStructuralGrid = useCallback(
+    (spacingMeters: number) => {
+      const next = generateStructuralGrid(
+        walls,
+        underlaySize,
+        calibration.pxPerMeter,
+        spacingMeters,
+        makeId
+      );
+      setStructuralGrid(next);
+      setLayers((prev) => ({ ...prev, showStructuralGrid: true }));
+      showNotice(
+        `Generated grid: ${next.verticalLines.length} cols (1–${next.verticalLines.length}) · ${next.horizontalLines.length} rows`
+      );
+    },
+    [calibration.pxPerMeter, showNotice, underlaySize, walls]
+  );
+
+  const handleGenerateStructuralGridFromWalls = useCallback(() => {
+    const next = generateGridFromOuterWalls(
+      walls,
+      underlaySize,
+      calibration.pxPerMeter,
+      structuralGrid.defaultSpacingMeters || 3,
+      makeId
+    );
+    setStructuralGrid(next);
+    setLayers((prev) => ({ ...prev, showStructuralGrid: true }));
+    showNotice(
+      `Mapped grid from walls: ${next.verticalLines.length} cols · ${next.horizontalLines.length} rows`
+    );
+  }, [calibration.pxPerMeter, showNotice, structuralGrid.defaultSpacingMeters, underlaySize, walls]);
+
+  const handleAutoGenerateGridForFloorId = useCallback(
+    (floorId: string) => {
+      const target = liveFloors.find((f) => f.id === floorId);
+      if (!target) return;
+      const next = generateStructuralGrid(
+        target.walls,
+        target.underlaySize,
+        target.calibration.pxPerMeter,
+        target.structuralGrid?.defaultSpacingMeters || 3,
+        makeId
+      );
+      if (floorId === activeFloorId) {
+        setStructuralGrid(next);
+        setLayers((prev) => ({ ...prev, showStructuralGrid: true }));
+      } else {
+        setFloors(
+          liveFloors.map((f) =>
+            f.id === floorId ? { ...f, structuralGrid: next } : f
+          )
+        );
+      }
+      showNotice(`Generated structural grid on ${target.name}`);
+    },
+    [activeFloorId, liveFloors, showNotice]
+  );
+
+  const handleAddGridLine = useCallback(
+    (axis: 'vertical' | 'horizontal') => {
+      setStructuralGrid((prev) =>
+        addGridLine(prev, axis, calibration.pxPerMeter, underlaySize, makeId)
+      );
+    },
+    [calibration.pxPerMeter, underlaySize]
+  );
+
+  const handleRemoveGridLine = useCallback(
+    (axis: 'vertical' | 'horizontal', lineId: string) => {
+      setStructuralGrid((prev) => removeGridLine(prev, axis, lineId, true));
+    },
+    []
+  );
+
+  const handleSetGridBaySpacing = useCallback(
+    (axis: 'vertical' | 'horizontal', bayIndex: number, spacingMeters: number) => {
+      setStructuralGrid((prev) =>
+        setGridBaySpacing(
+          prev,
+          axis,
+          bayIndex,
+          spacingMeters,
+          calibration.pxPerMeter,
+          underlaySize
+        )
+      );
+    },
+    [calibration.pxPerMeter, underlaySize]
+  );
+
+  const handleSetGridUniformSpacing = useCallback(
+    (axis: 'vertical' | 'horizontal', spacingMeters: number) => {
+      setStructuralGrid((prev) =>
+        setGridUniformSpacing(
+          prev,
+          axis,
+          spacingMeters,
+          calibration.pxPerMeter,
+          underlaySize
+        )
+      );
+    },
+    [calibration.pxPerMeter, underlaySize]
+  );
+
+  const handleClearStructuralGrid = useCallback(() => {
+    setStructuralGrid(createEmptyStructuralGrid(structuralGrid.defaultSpacingMeters));
+    showNotice('Cleared structural grid lines');
+  }, [showNotice, structuralGrid.defaultSpacingMeters]);
+
+  const handleChangeStructuralGrid = useCallback(
+    (next: StructuralGrid, _commit: boolean) => {
+      setStructuralGrid(next);
+    },
+    []
+  );
+
+  const handleApplyGridAlignment = useCallback(
+    (req: AlignFloorGridRequest) => {
+      const referenceFloor = liveFloors.find((f) => f.id === req.referenceFloorId);
+      if (!referenceFloor) return;
+
+      const snapshot: SnapshotState = {
+        walls,
+        openings,
+        labels,
+        dimensions,
+        areaMeasurements,
+        structuralGrid: cloneStructuralGrid(structuralGrid),
+        calibration: cloneCalibration(calibration),
+      };
+
+      const aligned = applyGridAlignmentToFloor(
+        {
+          walls,
+          openings,
+          dimensions,
+          areaMeasurements,
+          labels,
+          structuralGrid,
+          calibration,
+        },
+        req.transform,
+        {
+          transformWalls: req.transformWalls,
+          transformDimensionsAndAreas: req.transformDimensionsAndAreas,
+          transformLabels: req.transformLabels,
+          syncReferenceCalibration: req.syncReferenceCalibration,
+          referenceCalibration: referenceFloor.calibration,
+          referenceGrid: referenceFloor.structuralGrid,
+        }
+      );
+
+      setPast((prev) => [...prev.slice(-39), snapshot]);
+      setFuture([]);
+      setWalls(aligned.walls);
+      setOpenings(aligned.openings);
+      setDimensions(aligned.dimensions);
+      setAreaMeasurements(aligned.areaMeasurements);
+      setLabels(aligned.labels);
+      setStructuralGrid(aligned.structuralGrid);
+      setCalibration(aligned.calibration);
+      if (req.syncReferenceCalibration) {
+        setUnderlaySize({
+          width: referenceFloor.underlaySize.width,
+          height: referenceFloor.underlaySize.height,
+        });
+      }
+      setAlignGridOpen(false);
+      setGridPreviewOverlay(null);
+      clearAllSelections();
+
+      const scaleLabel =
+        req.scaleMode === 'independent'
+          ? `X ${(req.transform.scaleX * 100).toFixed(1)}% / Y ${(req.transform.scaleY * 100).toFixed(1)}%`
+          : `${(req.transform.scaleX * 100).toFixed(1)}%`;
+      showNotice(
+        `Aligned ${activeFloor.name} to ${referenceFloor.name} · scale ${scaleLabel}`
+      );
+    },
+    [
+      activeFloor.name,
+      areaMeasurements,
+      calibration,
+      clearAllSelections,
+      dimensions,
+      labels,
+      liveFloors,
+      openings,
+      showNotice,
+      structuralGrid,
+      walls,
+    ]
+  );
+
+  const referenceOverlayProp = useMemo(() => {
+    if (!alignGridOpen || !gridPreviewOverlay) return null;
+    const refFloor = liveFloors.find(
+      (f) => f.id === gridPreviewOverlay.referenceFloorId
+    );
+    if (!refFloor) return null;
+    return {
+      floorName: refFloor.name,
+      walls: refFloor.walls,
+      structuralGrid: refFloor.structuralGrid,
+      refAnchor: gridPreviewOverlay.transform?.refAnchor ?? null,
+    };
+  }, [alignGridOpen, gridPreviewOverlay, liveFloors]);
+
+  const adjacentFloorGhosts = useMemo(() => {
+    if (!layers.showAdjacentFloorGhost || alignGridOpen || liveFloors.length < 2) {
+      return [];
+    }
+    return buildAdjacentFloorGhostLayers(
+      activeFloor,
+      liveFloors,
+      referenceFloor.id,
+      layers.adjacentFloorGhostMode ?? 'both'
+    );
+  }, [
+    activeFloor,
+    alignGridOpen,
+    layers.adjacentFloorGhostMode,
+    layers.showAdjacentFloorGhost,
+    liveFloors,
+    referenceFloor.id,
+  ]);
+
+  const handleSetReferenceFloor = useCallback(
+    (floorId: string) => {
+      const target = liveFloors.find((f) => f.id === floorId);
+      if (!target) return;
+      setReferenceFloorId(target.id);
+      showNotice(`Set ${target.name} as reference floor for scale & grid`);
+    },
+    [liveFloors, showNotice]
+  );
+
+  const handleSyncAllFloorsToReference = useCallback(() => {
+    if (liveFloors.length < 2) return;
+    const synced = syncAllFloorsToReference(liveFloors, referenceFloor.id);
+    setFloors(synced);
+    if (activeFloorId !== referenceFloor.id) {
+      const updatedActive = synced.find((f) => f.id === activeFloorId);
+      if (updatedActive) {
+        setCalibration(cloneCalibration(updatedActive.calibration));
+        setUnderlaySize({
+          width: updatedActive.underlaySize.width,
+          height: updatedActive.underlaySize.height,
+        });
+        setStructuralGrid(cloneStructuralGrid(updatedActive.structuralGrid));
+      }
+    }
+    const otherCount = synced.length - 1;
+    showNotice(
+      `Synced scale & grid from ${referenceFloor.name} to ${otherCount} other floor${
+        otherCount === 1 ? '' : 's'
+      }`
+    );
+  }, [activeFloorId, liveFloors, referenceFloor, showNotice]);
+
+  const handleSyncActiveFloorFromReference = useCallback(() => {
+    if (activeFloorId === referenceFloor.id) return;
+    const snapshot: SnapshotState = {
+      walls,
+      openings,
+      labels,
+      dimensions,
+      areaMeasurements,
+      structuralGrid: cloneStructuralGrid(structuralGrid),
+      calibration: cloneCalibration(calibration),
+    };
+    const updated = syncFloorToReference(activeFloor, referenceFloor);
+    setPast((prev) => [...prev.slice(-39), snapshot]);
+    setFuture([]);
+    setCalibration(cloneCalibration(updated.calibration));
+    setUnderlaySize({
+      width: updated.underlaySize.width,
+      height: updated.underlaySize.height,
+    });
+    setStructuralGrid(cloneStructuralGrid(updated.structuralGrid));
+    setLayers((prev) => ({
+      ...prev,
+      showStructuralGrid: hasStructuralGridLines(updated.structuralGrid)
+        ? true
+        : prev.showStructuralGrid,
+    }));
+    showNotice(`Synced scale & grid from ${referenceFloor.name}`);
+  }, [
+    activeFloor,
+    activeFloorId,
+    areaMeasurements,
+    calibration,
+    dimensions,
+    labels,
+    openings,
+    referenceFloor,
+    showNotice,
+    structuralGrid,
+    walls,
+  ]);
+
+  const handleJumpToRoomOnFloor = useCallback(
+    (targetFloorId: string, targetRoomId: string) => {
+      const target = liveFloors.find((f) => f.id === targetFloorId);
+      if (!target) return;
+      if (targetFloorId !== activeFloorId) {
+        const sameSheetSize =
+          target.underlaySize.width === underlaySize.width &&
+          target.underlaySize.height === underlaySize.height;
+        setFloors(liveFloors);
+        applyFloorToActiveState(target, { preserveViewport: sameSheetSize });
+      }
+      setSelectedRoomId(targetRoomId);
+      setFocusRoomNonce((n) => n + 1);
+      setActiveTool('select');
+      showNotice(`Focused linked room on ${target.name}`);
+    },
+    [activeFloorId, applyFloorToActiveState, liveFloors, showNotice, underlaySize]
+  );
+
   const floorSlug = slugifyFloorName(activeFloor.name);
 
-  const buildExportSvgMarkup = (includeUnderlay: boolean) =>
+  const buildExportSvgMarkup = (
+    includeUnderlay: boolean,
+    includeStructuralGrid: boolean
+  ) =>
     buildDrawingSvg({
       width: underlaySize.width,
       height: underlaySize.height,
@@ -1875,52 +2485,84 @@ export default function App() {
       northAngleDeg,
       roomHvacTags,
       floorName: activeFloor.name,
+      structuralGrid,
+      includeStructuralGrid,
     });
 
-  const handleExportSvg = (includeUnderlay: boolean) => {
-    const svg = buildExportSvgMarkup(includeUnderlay);
+  const handleExportSvg = (
+    includeUnderlay: boolean,
+    includeStructuralGrid: boolean
+  ) => {
+    const svg = buildExportSvgMarkup(includeUnderlay, includeStructuralGrid);
     triggerFileDownload(`floor-plan-${floorSlug}.svg`, svg, 'image/svg+xml');
     setExportOpen(false);
     showNotice('Downloaded SVG vector line drawing');
   };
 
-  const handleExportPng = async (includeUnderlay: boolean) => {
-    const svg = buildExportSvgMarkup(includeUnderlay);
-    const pngBlob = await renderSvgToRasterBlob(
-      svg,
+  const handleExportPng = async (
+    includeUnderlay: boolean,
+    includeStructuralGrid: boolean
+  ) => {
+    const dims = getExportSheetDimensions(
       underlaySize.width,
       underlaySize.height,
+      structuralGrid,
+      includeStructuralGrid
+    );
+    const svg = buildExportSvgMarkup(includeUnderlay, includeStructuralGrid);
+    const pngBlob = await renderSvgToRasterBlob(
+      svg,
+      dims.width,
+      dims.height,
       'image/png'
     );
     if (pngBlob) {
-      triggerFileDownload('floor-plan-traced.png', pngBlob, 'image/png');
+      triggerFileDownload(`floor-plan-${floorSlug}.png`, pngBlob, 'image/png');
       showNotice('Downloaded high-resolution PNG sheet');
     }
     setExportOpen(false);
   };
 
-  const handleExportJpeg = async (includeUnderlay: boolean) => {
-    const svg = buildExportSvgMarkup(includeUnderlay);
-    const jpgBlob = await renderSvgToRasterBlob(
-      svg,
+  const handleExportJpeg = async (
+    includeUnderlay: boolean,
+    includeStructuralGrid: boolean
+  ) => {
+    const dims = getExportSheetDimensions(
       underlaySize.width,
       underlaySize.height,
+      structuralGrid,
+      includeStructuralGrid
+    );
+    const svg = buildExportSvgMarkup(includeUnderlay, includeStructuralGrid);
+    const jpgBlob = await renderSvgToRasterBlob(
+      svg,
+      dims.width,
+      dims.height,
       'image/jpeg',
       0.95
     );
     if (jpgBlob) {
-      triggerFileDownload('floor-plan-traced.jpg', jpgBlob, 'image/jpeg');
+      triggerFileDownload(`floor-plan-${floorSlug}.jpg`, jpgBlob, 'image/jpeg');
       showNotice('Downloaded high-resolution JPEG drawing');
     }
     setExportOpen(false);
   };
 
-  const handleExportPdf = async (includeUnderlay: boolean) => {
-    const svg = buildExportSvgMarkup(includeUnderlay);
-    const jpgBlob = await renderSvgToRasterBlob(
-      svg,
+  const handleExportPdf = async (
+    includeUnderlay: boolean,
+    includeStructuralGrid: boolean
+  ) => {
+    const dims = getExportSheetDimensions(
       underlaySize.width,
       underlaySize.height,
+      structuralGrid,
+      includeStructuralGrid
+    );
+    const svg = buildExportSvgMarkup(includeUnderlay, includeStructuralGrid);
+    const jpgBlob = await renderSvgToRasterBlob(
+      svg,
+      dims.width,
+      dims.height,
       'image/jpeg',
       0.95
     );
@@ -1935,8 +2577,8 @@ export default function App() {
       )}) - ${walls.length} walls, ${openings.length} openings`;
       const pdfBytes = buildPdfFromJpeg(
         jpegBytes,
-        underlaySize.width * 2,
-        underlaySize.height * 2,
+        dims.width * 2,
+        dims.height * 2,
         footer
       );
       triggerFileDownload(`floor-plan-${floorSlug}.pdf`, pdfBytes, 'application/pdf');
@@ -1983,11 +2625,16 @@ export default function App() {
       <FloorTabsBar
         floors={liveFloors}
         activeFloorId={activeFloorId}
+        referenceFloorId={referenceFloor.id}
         onSelectFloor={handleSelectFloor}
+        onSetReferenceFloor={handleSetReferenceFloor}
+        onSyncAllToReference={handleSyncAllFloorsToReference}
         onAddFloor={handleAddFloor}
         onRenameFloor={handleRenameFloor}
         onDuplicateFloor={handleDuplicateFloor}
         onDeleteFloor={handleDeleteFloor}
+        onOpenCopyElements={() => setCopyFloorOpen(true)}
+        onOpenAlignGrid={() => setAlignGridOpen(true)}
       />
 
       <main
@@ -2102,6 +2749,13 @@ export default function App() {
             onChangeNorthAngle={handleChangeNorthAngle}
             roomHvacTags={roomHvacTags}
             partitionHvacSpans={partitionHvacSpans}
+            structuralGrid={structuralGrid}
+            onChangeStructuralGrid={handleChangeStructuralGrid}
+            onQuickGenerateStructuralGrid={() =>
+              handleAutoGenerateStructuralGrid(structuralGrid.defaultSpacingMeters || 3)
+            }
+            referenceOverlay={referenceOverlayProp}
+            adjacentFloorGhosts={adjacentFloorGhosts}
             fitNonce={fitNonce}
           />
 
@@ -2208,9 +2862,26 @@ export default function App() {
           northAngleDeg={northAngleDeg}
           onChangeNorthAngle={handleChangeNorthAngle}
           activeFloorName={activeFloor.name}
+          floorCount={liveFloors.length}
+          isReferenceFloor={activeFloor.id === referenceFloor.id}
+          referenceFloorName={referenceFloor.name}
+          referencePxPerMeter={referenceFloor.calibration.pxPerMeter}
           roomHvacTags={roomHvacTags}
           onSetRoomHvac={handleSetRoomHvac}
           partitionHvacSpans={partitionHvacSpans}
+          structuralGrid={structuralGrid}
+          onAutoGenerateStructuralGrid={handleAutoGenerateStructuralGrid}
+          onGenerateStructuralGridFromWalls={handleGenerateStructuralGridFromWalls}
+          onAddGridLine={handleAddGridLine}
+          onRemoveGridLine={handleRemoveGridLine}
+          onSetGridBaySpacing={handleSetGridBaySpacing}
+          onSetGridUniformSpacing={handleSetGridUniformSpacing}
+          onClearStructuralGrid={handleClearStructuralGrid}
+          onOpenAlignGridModal={() => setAlignGridOpen(true)}
+          onSetAsReferenceFloor={() => handleSetReferenceFloor(activeFloor.id)}
+          onSyncAllFloorsToReference={handleSyncAllFloorsToReference}
+          onSyncFromReferenceFloor={handleSyncActiveFloorFromReference}
+          onJumpToRoomOnFloor={handleJumpToRoomOnFloor}
           widthPx={inspectorWidth}
         />
       </main>
@@ -2232,6 +2903,8 @@ export default function App() {
       {exportOpen && (
         <ExportModal
           hasUnderlay={Boolean(underlayImage)}
+          hasStructuralGrid={hasStructuralGridLines(structuralGrid)}
+          defaultIncludeStructuralGrid={layers.showStructuralGrid !== false && structuralGrid.enabled}
           wallCount={walls.length}
           openingCount={openings.length}
           labelCount={labels.length}
@@ -2240,6 +2913,34 @@ export default function App() {
           onExportJpeg={handleExportJpeg}
           onExportPdf={handleExportPdf}
           onClose={() => setExportOpen(false)}
+        />
+      )}
+
+      {copyFloorOpen && (
+        <CopyFloorElementsModal
+          floors={liveFloors}
+          activeFloorId={activeFloorId}
+          selectedWallCount={selectedWallIds.length}
+          selectedOpeningCount={selectedOpeningIds.length}
+          selectedWallIds={selectedWallIds}
+          selectedOpeningIds={selectedOpeningIds}
+          onCopy={handleCopyFloorElements}
+          onClose={() => setCopyFloorOpen(false)}
+        />
+      )}
+
+      {alignGridOpen && liveFloors.length >= 2 && (
+        <AlignFloorGridModal
+          floors={liveFloors}
+          activeFloor={activeFloor}
+          defaultReferenceFloorId={referenceFloor.id}
+          onAutoGenerateGridForFloor={handleAutoGenerateGridForFloorId}
+          onPreviewChange={setGridPreviewOverlay}
+          onApply={handleApplyGridAlignment}
+          onClose={() => {
+            setAlignGridOpen(false);
+            setGridPreviewOverlay(null);
+          }}
         />
       )}
 

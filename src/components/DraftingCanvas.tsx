@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   ActiveWallPoint,
+  AdjacentFloorGhostLayer,
   AreaMeasurement,
   CalibrationState,
   DetectedRoom,
@@ -14,6 +15,7 @@ import type {
   Point,
   SnapResult,
   ToolMode,
+  StructuralGrid,
   WallLineWeights,
   WallOpening,
   WallSegment,
@@ -42,6 +44,11 @@ import {
   snapPoint,
   vectorToCompassDirection,
 } from '../utils/geometry';
+import {
+  getStructuralGridSnapPoints,
+  moveGridLine,
+  sortAndOptionallyReindex,
+} from '../utils/structuralGrid';
 
 interface DraftingCanvasProps {
   underlayImage: HTMLImageElement | null;
@@ -134,6 +141,16 @@ interface DraftingCanvasProps {
   onChangeNorthAngle: (deg: number) => void;
   roomHvacTags: Record<string, boolean>;
   partitionHvacSpans: PartitionHvacSpan[];
+  structuralGrid?: StructuralGrid;
+  onChangeStructuralGrid?: (next: StructuralGrid, commit: boolean) => void;
+  onQuickGenerateStructuralGrid?: () => void;
+  referenceOverlay?: {
+    floorName: string;
+    walls: WallSegment[];
+    structuralGrid?: StructuralGrid;
+    refAnchor?: Point | null;
+  } | null;
+  adjacentFloorGhosts?: AdjacentFloorGhostLayer[];
   fitNonce: number;
 }
 
@@ -195,6 +212,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   onChangeNorthAngle,
   roomHvacTags,
   partitionHvacSpans,
+  structuralGrid,
+  onChangeStructuralGrid,
+  onQuickGenerateStructuralGrid,
+  referenceOverlay,
+  adjacentFloorGhosts,
   fitNonce,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -261,6 +283,14 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   const [draggingLabelRoomId, setDraggingLabelRoomId] = useState<string | null>(null);
   const [draggingCompass, setDraggingCompass] = useState(false);
   const [compassHovered, setCompassHovered] = useState(false);
+  const [draggingGridLine, setDraggingGridLine] = useState<{
+    axis: 'vertical' | 'horizontal';
+    lineId: string;
+  } | null>(null);
+  const [hoveredGridLine, setHoveredGridLine] = useState<{
+    axis: 'vertical' | 'horizontal';
+    lineId: string;
+  } | null>(null);
 
   // Inline manual label creation / edit popover
   const [labelPrompt, setLabelPrompt] = useState<{
@@ -457,9 +487,23 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       extraPts: Point[] = []
     ): SnapResult => {
       const gridPx = Math.max(8, calibration.pxPerMeter * 0.25); // 25cm drafting grid
+      const structExtras: Point[] = [];
+      if (layers.snapToStructuralGrid && structuralGrid?.enabled && !bypassAxisLock) {
+        const sSnap = getStructuralGridSnapPoints(structuralGrid);
+        for (const p of sSnap.intersections) {
+          structExtras.push(p);
+        }
+        // Also project perpendicular onto any single vertical or horizontal axis
+        for (const gx of sSnap.xs) {
+          structExtras.push({ x: gx, y: rawWorld.y });
+        }
+        for (const gy of sSnap.ys) {
+          structExtras.push({ x: rawWorld.x, y: gy });
+        }
+      }
       const combinedExtras = includeInnerWallCorners
-        ? [...innerWallSnapPoints, ...extraPts]
-        : extraPts;
+        ? [...innerWallSnapPoints, ...structExtras, ...extraPts]
+        : [...structExtras, ...extraPts];
       return snapPoint(rawWorld, walls, {
         snapEnabled: layers.snapEnabled,
         snapToEndpoints: layers.snapToEndpoints,
@@ -481,6 +525,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       layers.snapEnabled,
       layers.snapToEndpoints,
       layers.snapToGrid,
+      layers.snapToStructuralGrid,
+      structuralGrid,
       walls,
       zoom,
     ]
@@ -637,6 +683,266 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ctx.lineTo(underlayWidth, y);
       }
       ctx.stroke();
+    }
+
+    // Optional reference floor ghost overlay while mapping grids across floors
+    if (referenceOverlay) {
+      ctx.save();
+      if (referenceOverlay.walls.length > 0) {
+        ctx.strokeStyle = 'rgba(37, 99, 235, 0.28)';
+        ctx.lineWidth = Math.max(1.5 / zoom, 3);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        for (const rw of referenceOverlay.walls) {
+          ctx.moveTo(rw.start.x, rw.start.y);
+          ctx.lineTo(rw.end.x, rw.end.y);
+        }
+        ctx.stroke();
+      }
+      if (referenceOverlay.structuralGrid) {
+        const refCols = referenceOverlay.structuralGrid.verticalLines;
+        const refRows = referenceOverlay.structuralGrid.horizontalLines;
+        ctx.strokeStyle = 'rgba(37, 99, 235, 0.35)';
+        ctx.lineWidth = 1.25 / zoom;
+        ctx.setLineDash([6 / zoom, 4 / zoom]);
+        ctx.beginPath();
+        for (const col of refCols) {
+          ctx.moveTo(col.positionPx, -12 / zoom);
+          ctx.lineTo(col.positionPx, underlayHeight + 12 / zoom);
+        }
+        for (const row of refRows) {
+          ctx.moveTo(-12 / zoom, row.positionPx);
+          ctx.lineTo(underlayWidth + 12 / zoom, row.positionPx);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (referenceOverlay.refAnchor) {
+        const ar = 10 / zoom;
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = 2 / zoom;
+        ctx.beginPath();
+        ctx.arc(referenceOverlay.refAnchor.x, referenceOverlay.refAnchor.y, ar, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(referenceOverlay.refAnchor.x - ar * 1.4, referenceOverlay.refAnchor.y);
+        ctx.lineTo(referenceOverlay.refAnchor.x + ar * 1.4, referenceOverlay.refAnchor.y);
+        ctx.moveTo(referenceOverlay.refAnchor.x, referenceOverlay.refAnchor.y - ar * 1.4);
+        ctx.lineTo(referenceOverlay.refAnchor.x, referenceOverlay.refAnchor.y + ar * 1.4);
+        ctx.stroke();
+      }
+      ctx.restore();
+    } else if (
+      layers.showAdjacentFloorGhost &&
+      adjacentFloorGhosts &&
+      adjacentFloorGhosts.length > 0
+    ) {
+      // Optional click-through ghost overlay of the immediate floor below (teal) and/or above (indigo)
+      ctx.save();
+      for (const ghost of adjacentFloorGhosts) {
+        const isAbove = ghost.direction === 'above';
+        const strokeColor = isAbove
+          ? 'rgba(67, 56, 202, 0.36)'
+          : 'rgba(15, 118, 110, 0.36)';
+        const fillColor = isAbove
+          ? 'rgba(67, 56, 202, 0.055)'
+          : 'rgba(15, 118, 110, 0.055)';
+        const labelColor = isAbove
+          ? 'rgba(55, 48, 163, 0.78)'
+          : 'rgba(17, 94, 89, 0.78)';
+        const arrow = isAbove ? '↑' : '↓';
+
+        // Translucent room footprints
+        ctx.fillStyle = fillColor;
+        for (const gr of ghost.rooms) {
+          if (gr.polygon.length < 3) continue;
+          ctx.beginPath();
+          ctx.moveTo(gr.polygon[0].x, gr.polygon[0].y);
+          for (let i = 1; i < gr.polygon.length; i++) {
+            ctx.lineTo(gr.polygon[i].x, gr.polygon[i].y);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Dashed wall outlines
+        if (ghost.walls.length > 0) {
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = Math.max(1.2 / zoom, 2);
+          ctx.lineCap = 'round';
+          ctx.setLineDash(isAbove ? [8 / zoom, 5 / zoom] : [3 / zoom, 4 / zoom]);
+          ctx.beginPath();
+          for (const gw of ghost.walls) {
+            ctx.moveTo(gw.start.x, gw.start.y);
+            ctx.lineTo(gw.end.x, gw.end.y);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Subtle centered ghost room tags when zoomed legibly
+        if (zoom >= 0.4 && ghost.rooms.length > 0) {
+          const fontSize = Math.max(9.5, Math.min(11.5, 10.5)) / zoom;
+          ctx.font = `500 ${fontSize}px "JetBrains Mono", monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const yOffset =
+            adjacentFloorGhosts.length > 1
+              ? (isAbove ? -1 : 1) * (18 / zoom)
+              : 0;
+          ctx.fillStyle = labelColor;
+          for (const gr of ghost.rooms) {
+            const hvacText =
+              gr.hvac === true ? 'HVAC Yes' : gr.hvac === false ? 'No HVAC' : 'Untagged';
+            const parts = [`${arrow} ${gr.label}`];
+            if (gr.gridAddress) parts.push(`Grid ${gr.gridAddress}`);
+            parts.push(hvacText);
+            const tag = parts.join(' · ');
+            const tx = gr.centroid.x;
+            const ty = gr.centroid.y + yOffset;
+            ctx.fillText(tag, tx, ty);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // Structural grid lines with numbered bubbles on top (1, 2, 3...) and lettered bubbles on left (A, B, C...)
+    if (
+      layers.showStructuralGrid !== false &&
+      structuralGrid?.enabled &&
+      (structuralGrid.verticalLines.length > 0 || structuralGrid.horizontalLines.length > 0)
+    ) {
+      const bubbleOffset = 32 / zoom;
+      const bubbleR = 13 / zoom;
+      const extTail = 12 / zoom;
+      const sortedCols = sortAndOptionallyReindex(structuralGrid.verticalLines, 'vertical', false);
+      const sortedRows = sortAndOptionallyReindex(structuralGrid.horizontalLines, 'horizontal', false);
+
+      ctx.save();
+      // Vertical numbered columns
+      for (let i = 0; i < sortedCols.length; i++) {
+        const col = sortedCols[i];
+        const isActive =
+          (draggingGridLine?.axis === 'vertical' && draggingGridLine.lineId === col.id) ||
+          (hoveredGridLine?.axis === 'vertical' && hoveredGridLine.lineId === col.id);
+
+        ctx.strokeStyle = isActive ? '#2563EB' : 'rgba(100, 116, 139, 0.52)';
+        ctx.lineWidth = (isActive ? 1.6 : 1) / zoom;
+        ctx.setLineDash([7 / zoom, 4 / zoom, 1.5 / zoom, 4 / zoom]);
+        ctx.beginPath();
+        ctx.moveTo(col.positionPx, -(bubbleOffset - bubbleR));
+        ctx.lineTo(col.positionPx, underlayHeight + extTail);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Top callout bubble
+        const by = -bubbleOffset;
+        ctx.fillStyle = isActive ? '#2563EB' : '#FFFFFF';
+        ctx.strokeStyle = isActive ? '#1D4ED8' : '#475569';
+        ctx.lineWidth = 1.4 / zoom;
+        ctx.beginPath();
+        ctx.arc(col.positionPx, by, bubbleR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isActive ? '#FFFFFF' : '#0F172A';
+        ctx.font = `600 ${Math.max(8, 10.5) / zoom}px "JetBrains Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(col.label, col.positionPx, by + 0.5 / zoom);
+
+        // Live bay spacing readout when dragging this column
+        if (draggingGridLine?.axis === 'vertical' && draggingGridLine.lineId === col.id) {
+          const drawBayTag = (x1: number, x2: number) => {
+            const gapPx = Math.abs(x2 - x1);
+            if (gapPx < 16 / zoom) return;
+            const txt = formatDimension(
+              gapPx,
+              calibration.pxPerMeter,
+              calibration.unit,
+              calibration.isCalibrated
+            );
+            const mx = (x1 + x2) / 2;
+            const my = by;
+            ctx.save();
+            ctx.font = `600 ${10 / zoom}px "JetBrains Mono", monospace`;
+            const tw = ctx.measureText(txt).width + 8 / zoom;
+            const th = 16 / zoom;
+            ctx.fillStyle = '#0F172A';
+            ctx.fillRect(mx - tw / 2, my - th / 2, tw, th);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(txt, mx, my + 0.5 / zoom);
+            ctx.restore();
+          };
+          if (i > 0) drawBayTag(sortedCols[i - 1].positionPx, col.positionPx);
+          if (i < sortedCols.length - 1) drawBayTag(col.positionPx, sortedCols[i + 1].positionPx);
+        }
+      }
+
+      // Horizontal lettered rows
+      for (let i = 0; i < sortedRows.length; i++) {
+        const row = sortedRows[i];
+        const isActive =
+          (draggingGridLine?.axis === 'horizontal' && draggingGridLine.lineId === row.id) ||
+          (hoveredGridLine?.axis === 'horizontal' && hoveredGridLine.lineId === row.id);
+
+        ctx.strokeStyle = isActive ? '#2563EB' : 'rgba(100, 116, 139, 0.52)';
+        ctx.lineWidth = (isActive ? 1.6 : 1) / zoom;
+        ctx.setLineDash([7 / zoom, 4 / zoom, 1.5 / zoom, 4 / zoom]);
+        ctx.beginPath();
+        ctx.moveTo(-(bubbleOffset - bubbleR), row.positionPx);
+        ctx.lineTo(underlayWidth + extTail, row.positionPx);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Left callout bubble
+        const bx = -bubbleOffset;
+        ctx.fillStyle = isActive ? '#2563EB' : '#FFFFFF';
+        ctx.strokeStyle = isActive ? '#1D4ED8' : '#475569';
+        ctx.lineWidth = 1.4 / zoom;
+        ctx.beginPath();
+        ctx.arc(bx, row.positionPx, bubbleR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isActive ? '#FFFFFF' : '#0F172A';
+        ctx.font = `600 ${Math.max(8, 10.5) / zoom}px "JetBrains Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(row.label, bx, row.positionPx + 0.5 / zoom);
+
+        if (draggingGridLine?.axis === 'horizontal' && draggingGridLine.lineId === row.id) {
+          const drawBayTag = (y1: number, y2: number) => {
+            const gapPx = Math.abs(y2 - y1);
+            if (gapPx < 16 / zoom) return;
+            const txt = formatDimension(
+              gapPx,
+              calibration.pxPerMeter,
+              calibration.unit,
+              calibration.isCalibrated
+            );
+            const mx = bx;
+            const my = (y1 + y2) / 2;
+            ctx.save();
+            ctx.font = `600 ${10 / zoom}px "JetBrains Mono", monospace`;
+            const tw = ctx.measureText(txt).width + 8 / zoom;
+            const th = 16 / zoom;
+            ctx.fillStyle = '#0F172A';
+            ctx.fillRect(mx - tw / 2, my - th / 2, tw, th);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(txt, mx, my + 0.5 / zoom);
+            ctx.restore();
+          };
+          if (i > 0) drawBayTag(sortedRows[i - 1].positionPx, row.positionPx);
+          if (i < sortedRows.length - 1) drawBayTag(row.positionPx, sortedRows[i + 1].positionPx);
+        }
+      }
+      ctx.restore();
     }
 
     // Subtle HVAC room zone tints (Yes = emerald, No = amber)
@@ -1924,7 +2230,31 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     selectedRoomId,
     pulsePhase,
     viewportSize,
+    structuralGrid,
+    draggingGridLine,
+    hoveredGridLine,
+    referenceOverlay,
+    adjacentFloorGhosts,
   ]);
+
+  const hitTestGridBubble = (
+    worldPt: Point
+  ): { axis: 'vertical' | 'horizontal'; lineId: string } | null => {
+    if (layers.showStructuralGrid === false || !structuralGrid?.enabled) return null;
+    const bubbleOffset = 32 / zoom;
+    const hitR = 16 / zoom;
+    for (const col of structuralGrid.verticalLines) {
+      if (distance(worldPt, { x: col.positionPx, y: -bubbleOffset }) <= hitR) {
+        return { axis: 'vertical', lineId: col.id };
+      }
+    }
+    for (const row of structuralGrid.horizontalLines) {
+      if (distance(worldPt, { x: -bubbleOffset, y: row.positionPx }) <= hitR) {
+        return { axis: 'horizontal', lineId: row.id };
+      }
+    }
+    return null;
+  };
 
   const hitTestOpening = (worldPt: Point): WallOpening | null => {
     if (!layers.showOpenings) return null;
@@ -2103,6 +2433,20 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           const step = e.shiftKey ? 1 : 5;
           onChangeNorthAngle(Math.round(rawDeg / step) * step);
         }
+        return;
+      }
+    }
+
+    // Draggable structural grid bubble hit test (top numbers / left letters)
+    if (
+      onChangeStructuralGrid &&
+      activeTool !== 'dimension' &&
+      activeTool !== 'area' &&
+      activeTool !== 'calibrate'
+    ) {
+      const hitGrid = hitTestGridBubble(rawWorld);
+      if (hitGrid) {
+        setDraggingGridLine(hitGrid);
         return;
       }
     }
@@ -2552,6 +2896,27 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       return;
     }
 
+    if (draggingGridLine && structuralGrid && onChangeStructuralGrid) {
+      const rawPos = draggingGridLine.axis === 'vertical' ? rawWorld.x : rawWorld.y;
+      const nextGrid = moveGridLine(
+        structuralGrid,
+        draggingGridLine.axis,
+        draggingGridLine.lineId,
+        rawPos,
+        { width: underlayWidth, height: underlayHeight }
+      );
+      onChangeStructuralGrid(nextGrid, false);
+      return;
+    }
+
+    const hitGridHover = hitTestGridBubble(rawWorld);
+    if (
+      hitGridHover?.axis !== hoveredGridLine?.axis ||
+      hitGridHover?.lineId !== hoveredGridLine?.lineId
+    ) {
+      setHoveredGridLine(hitGridHover);
+    }
+
     const nearCompass =
       distance(rawWorld, { x: underlayWidth - 38, y: 38 }) <= Math.max(22, 22 / zoom);
     if (nearCompass !== compassHovered) {
@@ -2794,6 +3159,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (draggingGridLine && structuralGrid && onChangeStructuralGrid) {
+      onChangeStructuralGrid(structuralGrid, true);
+      setDraggingGridLine(null);
+      return;
+    }
     if (draggingCompass) {
       setDraggingCompass(false);
       return;
@@ -3044,7 +3414,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   };
 
   const cursorClass =
-    draggingCompass || compassHovered
+    draggingGridLine?.axis === 'vertical' || hoveredGridLine?.axis === 'vertical'
+      ? 'cursor-ew-resize'
+      : draggingGridLine?.axis === 'horizontal' || hoveredGridLine?.axis === 'horizontal'
+      ? 'cursor-ns-resize'
+      : draggingCompass || compassHovered
       ? 'cursor-pointer'
       : isPanning || activeTool === 'pan' || spacePressed
       ? 'cursor-grab active:cursor-grabbing'
@@ -3110,6 +3484,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       data-calibrated={calibration.isCalibrated ? 'true' : 'false'}
       data-hvac-tagged-rooms={Object.keys(roomHvacTags).length}
       data-hvac-partition-spans={partitionHvacSpans.filter((s) => s.hasTaggedSide).length}
+      data-grid-cols={structuralGrid?.verticalLines.length ?? 0}
+      data-grid-rows={structuralGrid?.horizontalLines.length ?? 0}
       className="relative flex-1 h-full overflow-hidden bg-slate-100 select-none"
     >
       <canvas
@@ -3221,6 +3597,40 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           }`}
         >
           Ortho
+        </button>
+
+        <span className="h-4 w-px bg-slate-200 mx-0.5 shrink-0" />
+
+        <button
+          type="button"
+          data-testid="toggle-structural-grid-toolbar"
+          aria-pressed={Boolean(
+            layers.showStructuralGrid !== false &&
+              structuralGrid?.enabled &&
+              (structuralGrid.verticalLines.length > 0 || structuralGrid.horizontalLines.length > 0)
+          )}
+          onClick={() => {
+            const hasLines =
+              structuralGrid &&
+              (structuralGrid.verticalLines.length > 0 || structuralGrid.horizontalLines.length > 0);
+            if (!hasLines && onQuickGenerateStructuralGrid) {
+              onQuickGenerateStructuralGrid();
+              return;
+            }
+            const currentlyOn =
+              layers.showStructuralGrid !== false && Boolean(structuralGrid?.enabled);
+            onUpdateLayers({ showStructuralGrid: !currentlyOn });
+          }}
+          data-tooltip="Show or hide numbered (1, 2, 3) and lettered (A, B, C) structural grid lines"
+          className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            layers.showStructuralGrid !== false &&
+            structuralGrid?.enabled &&
+            (structuralGrid.verticalLines.length > 0 || structuralGrid.horizontalLines.length > 0)
+              ? 'bg-blue-50 text-blue-700 border border-blue-200'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Axes 1/A
         </button>
       </div>
 
