@@ -11,6 +11,7 @@ import {
   Redo2,
   Ruler,
   RulerDimensionLine,
+  Scissors,
   Square,
   Type,
   Undo2,
@@ -69,6 +70,13 @@ const TOOLS: Array<{
     shortcut: 'I',
     icon: PenTool,
     hint: 'Draw thinner interior partition walls',
+  },
+  {
+    id: 'cut-line',
+    label: 'Cut Line',
+    shortcut: 'X',
+    icon: Scissors,
+    hint: 'Split an outer or inner wall at a point, or cut out a gap between two points',
   },
   {
     id: 'door',

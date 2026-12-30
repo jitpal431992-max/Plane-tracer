@@ -9,6 +9,7 @@ export type ToolMode =
   | 'multi-select'
   | 'outer-wall'
   | 'inner-wall'
+  | 'cut-line'
   | 'door'
   | 'window'
   | 'dimension'
@@ -16,6 +17,9 @@ export type ToolMode =
   | 'calibrate'
   | 'label'
   | 'pan';
+
+export type CutLineMode = 'split' | 'gap';
+export type CutWallFilter = 'all' | 'outer' | 'inner';
 
 export type LabelMode = 'auto' | 'manual' | 'both';
 
@@ -64,6 +68,26 @@ export interface WallOpening {
   hingeEnd?: 'start' | 'end';
   /** Door orientation rotation in 90-degree steps (0, 90, 180, 270) */
   rotationDeg?: number;
+  /** Optional user-assigned group code overriding automatic dimension grouping */
+  manualGroupCode?: string;
+}
+
+export interface OpeningPreset {
+  id: string;
+  code: string;
+  kind: OpeningKind;
+  widthMeters: number;
+  heightMeters: number;
+  sillHeightMeters: number;
+  doorVariant?: DoorVariant;
+}
+
+export interface OpeningGroupSizeOption {
+  widthMeters: number;
+  heightMeters: number;
+  sillHeightMeters: number;
+  doorVariant?: DoorVariant;
+  count: number;
 }
 
 export interface OpeningDefaults {
@@ -259,6 +283,7 @@ export interface LayerSettings {
   snapToStructuralGrid?: boolean;
   showAdjacentFloorGhost?: boolean;
   adjacentFloorGhostMode?: AdjacentFloorGhostMode;
+  showOpeningGroupCodes?: boolean;
   snapEnabled: boolean;
   snapToGrid: boolean;
   snapToEndpoints: boolean;
@@ -309,6 +334,10 @@ export interface StructuralGrid {
   horizontalLines: GridAxisLine[];
   /** Nominal bay spacing in meters used when auto-generating or adding lines */
   defaultSpacingMeters: number;
+  /** When true, vertical column labels count right-to-left (N...2, 1) */
+  reverseVertical?: boolean;
+  /** When true, horizontal row labels count bottom-to-top (...C, B, A) */
+  reverseHorizontal?: boolean;
 }
 
 export interface FloorPlanLevel {
@@ -332,6 +361,72 @@ export interface FloorPlanLevel {
   } | null;
 }
 
+export interface OpeningGroupSummary {
+  signature: string;
+  code: string;
+  isCustomCode: boolean;
+  isManualGroup?: boolean;
+  kind: OpeningKind;
+  widthMeters: number;
+  heightMeters: number;
+  sillHeightMeters: number;
+  doorVariant?: DoorVariant;
+  count: number;
+  areaPerUnitSqM: number;
+  totalAreaSqM: number;
+  openingIds: string[];
+  distinctSizes?: OpeningGroupSizeOption[];
+}
+
+export interface ClipboardOpeningPayload {
+  type: 'opening';
+  kind: OpeningKind;
+  widthMeters: number;
+  heightMeters?: number;
+  sillHeightMeters?: number;
+  swingSide: 1 | -1;
+  doorVariant?: DoorVariant;
+  hingeEnd?: 'start' | 'end';
+  rotationDeg?: number;
+  groupCode: string;
+  manualGroupCode?: string;
+}
+
+export interface ClipboardWallItem {
+  dxStart: number;
+  dyStart: number;
+  dxEnd: number;
+  dyEnd: number;
+  kind: WallKind;
+  thicknessMeters: number;
+  showDimension: boolean;
+  customLabel?: string;
+}
+
+export interface ClipboardHostedOpeningItem {
+  wallIndex: number;
+  t: number;
+  kind: OpeningKind;
+  widthMeters: number;
+  heightMeters?: number;
+  sillHeightMeters?: number;
+  swingSide: 1 | -1;
+  doorVariant?: DoorVariant;
+  hingeEnd?: 'start' | 'end';
+  rotationDeg?: number;
+  manualGroupCode?: string;
+}
+
+export interface ClipboardWallSectionPayload {
+  type: 'walls';
+  anchor: Point;
+  walls: ClipboardWallItem[];
+  openings: ClipboardHostedOpeningItem[];
+  sourceFloorName: string;
+}
+
+export type WorkspaceClipboard = ClipboardOpeningPayload | ClipboardWallSectionPayload;
+
 export interface FloorPlanProject {
   walls: WallSegment[];
   openings: WallOpening[];
@@ -346,4 +441,6 @@ export interface FloorPlanProject {
   activeFloorId?: string;
   referenceFloorId?: string;
   roomHvacTags?: Record<string, boolean>;
+  openingGroupCodes?: Record<string, string>;
+  openingPresets?: OpeningPreset[];
 }

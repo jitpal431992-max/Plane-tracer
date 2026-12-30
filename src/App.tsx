@@ -20,6 +20,8 @@ import type {
   ActiveWallPoint,
   AreaMeasurement,
   CalibrationState,
+  CutLineMode,
+  CutWallFilter,
   DoorVariant,
   DrawingTextHint,
   FloorPlanLevel,
@@ -28,6 +30,7 @@ import type {
   ManualDimension,
   OpeningDefaults,
   OpeningKind,
+  OpeningPreset,
   PlanLabel,
   Point,
   RoomScheduleRow,
@@ -38,7 +41,21 @@ import type {
   WallLineWeights,
   WallOpening,
   WallSegment,
+  WorkspaceClipboard,
 } from './types/floorplan';
+import {
+  buildOpeningClipboard,
+  buildOpeningGroups,
+  buildWallSectionClipboard,
+  cutGapInWall,
+  formatUnitDecimal,
+  getOpeningDimensionSignature,
+  instantiateOpeningClipboard,
+  instantiateWallSectionClipboard,
+  resolveOpeningGroupCodeMap,
+  splitWallAtParameter,
+  type OpeningDimensionChoice,
+} from './utils/wallOpsAndGroups';
 import { traceWallsFromImageData } from './utils/autoTrace';
 import {
   buildDrawingSvg,
@@ -54,6 +71,7 @@ import {
   cloneStructuralGrid,
   createEmptyStructuralGrid,
   enrichRoomScheduleWithCrossFloorLinks,
+  flipGridAxisOrder,
   generateGridFromOuterWalls,
   generateStructuralGrid,
   hasStructuralGridLines,
@@ -143,6 +161,7 @@ const DEFAULT_LAYERS: LayerSettings = {
   snapToStructuralGrid: true,
   showAdjacentFloorGhost: false,
   adjacentFloorGhostMode: 'both',
+  showOpeningGroupCodes: true,
   snapEnabled: true,
   snapToGrid: false,
   snapToEndpoints: true,
@@ -237,6 +256,12 @@ export default function App() {
   const [layers, setLayers] = useState<LayerSettings>(DEFAULT_LAYERS);
 
   const [activeTool, setActiveTool] = useState<ToolMode>('outer-wall');
+  const [cutLineMode, setCutLineMode] = useState<CutLineMode>('split');
+  const [cutWallFilter, setCutWallFilter] = useState<CutWallFilter>('all');
+  const [openingGroupCodes, setOpeningGroupCodes] = useState<Record<string, string>>({});
+  const [openingPresets, setOpeningPresets] = useState<OpeningPreset[]>([]);
+  const [clipboard, setClipboard] = useState<WorkspaceClipboard | null>(null);
+  const [pasteActive, setPasteActive] = useState<boolean>(false);
   const [selectedWallIds, setSelectedWallIds] = useState<string[]>([]);
   const [selectedOpeningIds, setSelectedOpeningIds] = useState<string[]>([]);
   const [selectedLabelId, setSelectedLabelId] = useState<string | null>(null);
@@ -420,6 +445,22 @@ export default function App() {
         if (typeof parsed.northAngleDeg === 'number') {
           setNorthAngleDeg(normalizeNorthAngle(parsed.northAngleDeg));
         }
+        if (parsed.openingGroupCodes && typeof parsed.openingGroupCodes === 'object') {
+          setOpeningGroupCodes(parsed.openingGroupCodes);
+        }
+        if (Array.isArray(parsed.openingPresets)) {
+          setOpeningPresets(
+            parsed.openingPresets.filter(
+              (p: Partial<OpeningPreset>) =>
+                p &&
+                typeof p.id === 'string' &&
+                typeof p.code === 'string' &&
+                (p.kind === 'door' || p.kind === 'window') &&
+                typeof p.widthMeters === 'number' &&
+                p.widthMeters > 0
+            )
+          );
+        }
 
         if (Array.isArray(parsed.floors) && parsed.floors.length > 0) {
           const loadedFloors: FloorPlanLevel[] = parsed.floors.map(
@@ -577,6 +618,8 @@ export default function App() {
         drawingTextHints,
         northAngleDeg,
         roomHvacTags,
+        openingGroupCodes,
+        openingPresets,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -595,6 +638,8 @@ export default function App() {
     liveFloors,
     northAngleDeg,
     openingDefaults,
+    openingGroupCodes,
+    openingPresets,
     openings,
     referenceFloor.id,
     roomHvacTags,
@@ -780,9 +825,406 @@ export default function App() {
     [roomScheduleRows]
   );
 
+  const openingGroups = useMemo(
+    () => buildOpeningGroups(openings, openingGroupCodes),
+    [openings, openingGroupCodes]
+  );
+
+  const openingGroupCodeMap = useMemo(
+    () => resolveOpeningGroupCodeMap(openings, openingGroupCodes),
+    [openings, openingGroupCodes]
+  );
+
+  const handleSetOpeningGroupCode = useCallback(
+    (signature: string, rawCode: string) => {
+      const cleaned = rawCode.trim();
+      setOpeningGroupCodes((prev) => {
+        const next = { ...prev };
+        if (!cleaned) delete next[signature];
+        else next[signature] = cleaned.slice(0, 12);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleAddOpeningPreset = useCallback(
+    (input: Omit<OpeningPreset, 'id'>) => {
+      const code = input.code.trim().slice(0, 12);
+      if (!code || !(input.widthMeters > 0) || !(input.heightMeters > 0)) return;
+      const preset: OpeningPreset = {
+        id: makeId('preset'),
+        code,
+        kind: input.kind,
+        widthMeters: Math.max(0.1, Math.min(12, Math.round(input.widthMeters * 1000) / 1000)),
+        heightMeters: Math.max(0.1, Math.min(6, Math.round(input.heightMeters * 1000) / 1000)),
+        sillHeightMeters:
+          input.kind === 'window'
+            ? Math.max(0, Math.min(4, Math.round((input.sillHeightMeters ?? 0.9) * 1000) / 1000))
+            : 0,
+        doorVariant: input.kind === 'door' ? input.doorVariant ?? 'single' : undefined,
+      };
+      setOpeningPresets((prev) => [...prev, preset]);
+      showNotice(
+        `Saved ${preset.kind} type ${preset.code} (${formatUnitDecimal(
+          preset.widthMeters,
+          calibration.unit
+        )}×${formatUnitDecimal(preset.heightMeters, calibration.unit)} ${calibration.unit})`
+      );
+    },
+    [calibration.unit, showNotice]
+  );
+
+  const handleDeleteOpeningPreset = useCallback(
+    (presetId: string) => {
+      setOpeningPresets((prev) => prev.filter((p) => p.id !== presetId));
+      showNotice('Removed custom opening type preset');
+    },
+    [showNotice]
+  );
+
+  const handlePlaceOpeningPreset = useCallback(
+    (preset: OpeningPreset) => {
+      setClipboard({
+        type: 'opening',
+        kind: preset.kind,
+        widthMeters: preset.widthMeters,
+        heightMeters: preset.heightMeters,
+        sillHeightMeters: preset.kind === 'window' ? preset.sillHeightMeters : undefined,
+        swingSide: 1,
+        doorVariant: preset.kind === 'door' ? preset.doorVariant ?? 'single' : undefined,
+        hingeEnd: preset.kind === 'door' ? 'start' : undefined,
+        rotationDeg: preset.kind === 'door' ? 0 : undefined,
+        groupCode: preset.code,
+        manualGroupCode: preset.code,
+      });
+      setPasteActive(true);
+      setActiveWallPoint(null);
+      showNotice(
+        `Click any wall to place ${preset.code} (${formatUnitDecimal(
+          preset.widthMeters,
+          calibration.unit
+        )}×${formatUnitDecimal(preset.heightMeters, calibration.unit)} ${calibration.unit}) · Esc to exit`
+      );
+    },
+    [calibration.unit, showNotice]
+  );
+
+  const clampOpeningWidthToWall = useCallback(
+    (wallId: string, desiredWidthMeters: number): { widthMeters: number; clamped: boolean } => {
+      const host = walls.find((w) => w.id === wallId);
+      if (!host) return { widthMeters: desiredWidthMeters, clamped: false };
+      const wallLenMeters =
+        distance(host.start, host.end) / Math.max(10, calibration.pxPerMeter);
+      const maxFit = Math.max(0.2, Math.round((wallLenMeters - 0.04) * 1000) / 1000);
+      if (desiredWidthMeters > maxFit && wallLenMeters > 0.25) {
+        return { widthMeters: maxFit, clamped: true };
+      }
+      return { widthMeters: desiredWidthMeters, clamped: false };
+    },
+    [calibration.pxPerMeter, walls]
+  );
+
+  const handleApplyDimensionChoiceToOpenings = useCallback(
+    (openingIds: string[], choice: OpeningDimensionChoice) => {
+      if (openingIds.length === 0) return;
+      const targetSet = new Set(openingIds);
+      let clampedCount = 0;
+      const updated = openings.map((o) => {
+        if (!targetSet.has(o.id)) return o;
+        const { widthMeters, clamped } = clampOpeningWidthToWall(
+          o.wallId,
+          choice.widthMeters
+        );
+        if (clamped) clampedCount += 1;
+        return {
+          ...o,
+          widthMeters,
+          heightMeters: choice.heightMeters,
+          sillHeightMeters: o.kind === 'window' ? choice.sillHeightMeters : o.sillHeightMeters,
+          doorVariant:
+            o.kind === 'door' ? choice.doorVariant ?? o.doorVariant ?? 'single' : o.doorVariant,
+          manualGroupCode:
+            choice.assignGroupCode !== undefined
+              ? choice.assignGroupCode.trim() || undefined
+              : o.manualGroupCode,
+        };
+      });
+      commitHistory(walls, labels, updated);
+      const sizeStr = `${formatUnitDecimal(choice.widthMeters, calibration.unit)}×${formatUnitDecimal(
+        choice.heightMeters,
+        calibration.unit
+      )} ${calibration.unit}`;
+      showNotice(
+        `Applied ${choice.code} (${sizeStr}) to ${targetSet.size} opening${
+          targetSet.size === 1 ? '' : 's'
+        }${clampedCount > 0 ? ' (clamped to wall length)' : ''}`
+      );
+    },
+    [calibration.unit, clampOpeningWidthToWall, commitHistory, labels, openings, showNotice, walls]
+  );
+
+  const handleApplyOpeningPresetToSelection = useCallback(
+    (preset: OpeningPreset) => {
+      if (selectedOpeningIds.length === 0) return;
+      handleApplyDimensionChoiceToOpenings(selectedOpeningIds, {
+        key: `preset::${preset.id}`,
+        source: 'preset',
+        code: preset.code,
+        label: preset.code,
+        kind: preset.kind,
+        widthMeters: preset.widthMeters,
+        heightMeters: preset.heightMeters,
+        sillHeightMeters: preset.sillHeightMeters,
+        doorVariant: preset.doorVariant,
+        assignGroupCode: preset.code,
+      });
+    },
+    [handleApplyDimensionChoiceToOpenings, selectedOpeningIds]
+  );
+
+  const handleAssignManualGroupToOpenings = useCallback(
+    (openingIds: string[], rawCode: string) => {
+      if (openingIds.length === 0) return;
+      const cleaned = rawCode.trim().slice(0, 12);
+      const targetSet = new Set(openingIds);
+      const updated = openings.map((o) =>
+        targetSet.has(o.id)
+          ? { ...o, manualGroupCode: cleaned || undefined }
+          : o
+      );
+      commitHistory(walls, labels, updated);
+      showNotice(
+        cleaned
+          ? `Assigned ${targetSet.size} opening${targetSet.size === 1 ? '' : 's'} to group ${cleaned}`
+          : `Reset ${targetSet.size} opening${targetSet.size === 1 ? '' : 's'} to auto-group by size`
+      );
+    },
+    [commitHistory, labels, openings, showNotice, walls]
+  );
+
+  const handleApplyOpeningSizeToGroup = useCallback(
+    (sourceOpening: WallOpening) => {
+      const sig = getOpeningDimensionSignature(sourceOpening);
+      const selectedPrevGroup = openingGroups.find((g) =>
+        g.openingIds.includes(sourceOpening.id)
+      );
+      if (!selectedPrevGroup) return;
+      const targetIds = new Set(selectedPrevGroup.openingIds);
+      const updated = openings.map((o) =>
+        targetIds.has(o.id)
+          ? {
+              ...o,
+              widthMeters: sourceOpening.widthMeters,
+              heightMeters: sourceOpening.heightMeters,
+              sillHeightMeters: sourceOpening.sillHeightMeters,
+              doorVariant: sourceOpening.doorVariant,
+            }
+          : o
+      );
+      commitHistory(walls, labels, updated);
+      showNotice(
+        `Updated ${targetIds.size} opening${targetIds.size === 1 ? '' : 's'} in group ${selectedPrevGroup.code}`
+      );
+      void sig;
+    },
+    [commitHistory, labels, openingGroups, openings, showNotice, walls]
+  );
+
+  const handleSelectOpeningGroup = useCallback(
+    (openingIds: string[]) => {
+      if (openingIds.length === 0) return;
+      setSelectedWallIds([]);
+      setSelectedOpeningIds(openingIds);
+      setSelectedLabelId(null);
+      setSelectedDimensionId(null);
+      setSelectedAreaId(null);
+      setActiveWallPoint(null);
+      setPasteActive(false);
+      setActiveTool('select');
+    },
+    []
+  );
+
+  const handleCopySelection = useCallback(() => {
+    if (selectedWallIds.length > 0) {
+      const payload = buildWallSectionClipboard(
+        walls,
+        openings,
+        selectedWallIds,
+        activeFloor.name
+      );
+      if (!payload) return;
+      setClipboard(payload);
+      setPasteActive(false);
+      showNotice(
+        `Copied ${payload.walls.length} wall${payload.walls.length === 1 ? '' : 's'}${
+          payload.openings.length > 0
+            ? ` & ${payload.openings.length} opening${payload.openings.length === 1 ? '' : 's'}`
+            : ''
+        } (Ctrl+V to paste)`
+      );
+      return;
+    }
+    if (selectedOpeningIds.length > 0) {
+      const op = openings.find((o) => o.id === selectedOpeningIds[0]);
+      if (!op) return;
+      const code = openingGroupCodeMap.get(op.id) ?? (op.kind === 'door' ? 'D' : 'W');
+      setClipboard(buildOpeningClipboard(op, code));
+      setPasteActive(false);
+      showNotice(
+        `Copied ${op.kind} ${code} (${formatUnitDecimal(op.widthMeters, calibration.unit)}${calibration.unit}) — switch floor or press Ctrl+V to paste`
+      );
+    }
+  }, [
+    activeFloor.name,
+    calibration.unit,
+    openingGroupCodeMap,
+    openings,
+    selectedOpeningIds,
+    selectedWallIds,
+    showNotice,
+    walls,
+  ]);
+
+  const handleCopyOpeningGroup = useCallback(
+    (groupSignature: string) => {
+      const grp = openingGroups.find((g) => g.signature === groupSignature);
+      if (!grp || grp.openingIds.length === 0) return;
+      const op = openings.find((o) => o.id === grp.openingIds[0]);
+      if (!op) return;
+      setClipboard(buildOpeningClipboard(op, grp.code));
+      setPasteActive(true);
+      showNotice(
+        `Copied ${grp.code} (${formatUnitDecimal(grp.widthMeters, calibration.unit)}×${formatUnitDecimal(grp.heightMeters, calibration.unit)}${calibration.unit}) — click any wall to paste`
+      );
+    },
+    [calibration.unit, openingGroups, openings, showNotice]
+  );
+
+  const handleStartPaste = useCallback(() => {
+    if (!clipboard) return;
+    setPasteActive(true);
+    setActiveWallPoint(null);
+    if (clipboard.type === 'opening') {
+      showNotice(
+        `Paste mode: click any wall to place ${clipboard.groupCode} (${formatUnitDecimal(clipboard.widthMeters, calibration.unit)}${calibration.unit}) · Esc to exit`
+      );
+    } else {
+      showNotice(
+        `Paste mode: click canvas to place ${clipboard.walls.length} wall${
+          clipboard.walls.length === 1 ? '' : 's'
+        }${
+          clipboard.openings.length > 0
+            ? ` & ${clipboard.openings.length} opening${clipboard.openings.length === 1 ? '' : 's'}`
+            : ''
+        } · Esc to exit`
+      );
+    }
+  }, [calibration.unit, clipboard, showNotice]);
+
+  const handleClearClipboard = useCallback(() => {
+    setClipboard(null);
+    setPasteActive(false);
+  }, []);
+
+  const handlePasteOpeningAt = useCallback(
+    (wallId: string, t: number) => {
+      if (!clipboard || clipboard.type !== 'opening') return;
+      const newOp = instantiateOpeningClipboard(clipboard, wallId, t, makeId);
+      commitHistory(walls, labels, [...openings, newOp]);
+      setSelectedWallIds([]);
+      setSelectedOpeningIds([newOp.id]);
+      showNotice(`Pasted ${clipboard.groupCode} onto ${activeFloor.name}`);
+    },
+    [activeFloor.name, clipboard, commitHistory, labels, openings, showNotice, walls]
+  );
+
+  const handlePasteWallsAt = useCallback(
+    (targetCenter: Point) => {
+      if (!clipboard || clipboard.type !== 'walls') return;
+      const created = instantiateWallSectionClipboard(clipboard, targetCenter, makeId);
+      commitHistory(
+        [...walls, ...created.walls],
+        labels,
+        [...openings, ...created.openings]
+      );
+      setSelectedWallIds(created.walls.map((w) => w.id));
+      setSelectedOpeningIds(created.openings.map((o) => o.id));
+      setPasteActive(false);
+      setActiveTool('select');
+      showNotice(
+        `Pasted ${created.walls.length} wall${created.walls.length === 1 ? '' : 's'}${
+          created.openings.length > 0
+            ? ` & ${created.openings.length} opening${created.openings.length === 1 ? '' : 's'}`
+            : ''
+        } onto ${activeFloor.name}`
+      );
+    },
+    [activeFloor.name, clipboard, commitHistory, labels, openings, showNotice, walls]
+  );
+
+  const handleCutWallSplit = useCallback(
+    (wallId: string, tSplit: number) => {
+      const target = walls.find((w) => w.id === wallId);
+      if (!target) return;
+      const idA = makeId('wall');
+      const idB = makeId('wall');
+      const res = splitWallAtParameter(
+        target,
+        openings,
+        tSplit,
+        idA,
+        idB,
+        calibration.pxPerMeter
+      );
+      const nextWalls = walls.flatMap((w) => (w.id === wallId ? res.segments : [w]));
+      commitHistory(nextWalls, labels, res.openings);
+      setSelectedWallIds([idA]);
+      setSelectedOpeningIds([]);
+      setActiveWallPoint(null);
+      showNotice(
+        `Split ${target.kind} wall into 2 segments${
+          res.removedOpenings > 0 ? ` (${res.removedOpenings} intersected opening removed)` : ''
+        }`
+      );
+    },
+    [calibration.pxPerMeter, commitHistory, labels, openings, showNotice, walls]
+  );
+
+  const handleCutWallGap = useCallback(
+    (wallId: string, tStart: number, tEnd: number) => {
+      const target = walls.find((w) => w.id === wallId);
+      if (!target) return;
+      const idLeft = makeId('wall');
+      const idRight = makeId('wall');
+      const res = cutGapInWall(
+        target,
+        openings,
+        tStart,
+        tEnd,
+        idLeft,
+        idRight,
+        calibration.pxPerMeter
+      );
+      const nextWalls = walls.flatMap((w) => (w.id === wallId ? res.segments : [w]));
+      commitHistory(nextWalls, labels, res.openings);
+      setSelectedWallIds(res.segments.length > 0 ? [res.segments[0].id] : []);
+      setSelectedOpeningIds([]);
+      setActiveWallPoint(null);
+      showNotice(
+        `Cut ${res.gapMeters.toFixed(2)} m gap in ${target.kind} wall${
+          res.removedOpenings > 0 ? ` (${res.removedOpenings} opening removed)` : ''
+        }`
+      );
+    },
+    [calibration.pxPerMeter, commitHistory, labels, openings, showNotice, walls]
+  );
+
   const handleSelectTool = useCallback(
     (tool: ToolMode) => {
       setActiveTool(tool);
+      setPasteActive(false);
       if (tool !== 'select' && tool !== 'multi-select') {
         clearAllSelections();
       }
@@ -803,8 +1245,25 @@ export default function App() {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'c') {
+        if (selectedWallIds.length > 0 || selectedOpeningIds.length > 0) {
+          e.preventDefault();
+          handleCopySelection();
+          return;
+        }
+      }
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'v') {
+        if (clipboard) {
+          e.preventDefault();
+          handleStartPaste();
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         setActiveWallPoint(null);
+        setPasteActive(false);
         return;
       }
 
@@ -903,6 +1362,7 @@ export default function App() {
       else if (key === 'm') handleSelectTool('multi-select');
       else if (key === 'o') handleSelectTool('outer-wall');
       else if (key === 'i') handleSelectTool('inner-wall');
+      else if (key === 'x') handleSelectTool('cut-line');
       else if (key === 'd') handleSelectTool('door');
       else if (key === 'w') handleSelectTool('window');
       else if (key === 'n') handleSelectTool('dimension');
@@ -923,10 +1383,13 @@ export default function App() {
   }, [
     areaMeasurements,
     calibration.pxPerMeter,
+    clipboard,
     commitHistory,
     dimensions,
+    handleCopySelection,
     handleRedo,
     handleSelectTool,
+    handleStartPaste,
     handleUndo,
     labels,
     openings,
@@ -2217,6 +2680,29 @@ export default function App() {
     []
   );
 
+  const handleFlipGridAxis = useCallback(
+    (axis: 'vertical' | 'horizontal') => {
+      setStructuralGrid((prev) => {
+        const next = flipGridAxisOrder(prev, axis);
+        if (axis === 'vertical') {
+          showNotice(
+            next.reverseVertical
+              ? `Flipped columns right-to-left (${next.verticalLines[0]?.label ?? ''} → ${next.verticalLines[next.verticalLines.length - 1]?.label ?? ''})`
+              : `Flipped columns left-to-right (${next.verticalLines[0]?.label ?? ''} → ${next.verticalLines[next.verticalLines.length - 1]?.label ?? ''})`
+          );
+        } else {
+          showNotice(
+            next.reverseHorizontal
+              ? `Flipped rows bottom-to-top (${next.horizontalLines[0]?.label ?? ''} → ${next.horizontalLines[next.horizontalLines.length - 1]?.label ?? ''})`
+              : `Flipped rows top-to-bottom (${next.horizontalLines[0]?.label ?? ''} → ${next.horizontalLines[next.horizontalLines.length - 1]?.label ?? ''})`
+          );
+        }
+        return next;
+      });
+    },
+    [showNotice]
+  );
+
   const handleSetGridBaySpacing = useCallback(
     (axis: 'vertical' | 'horizontal', bayIndex: number, spacingMeters: number) => {
       setStructuralGrid((prev) =>
@@ -2756,6 +3242,23 @@ export default function App() {
             }
             referenceOverlay={referenceOverlayProp}
             adjacentFloorGhosts={adjacentFloorGhosts}
+            cutLineMode={cutLineMode}
+            cutWallFilter={cutWallFilter}
+            onChangeCutLineMode={setCutLineMode}
+            onChangeCutWallFilter={setCutWallFilter}
+            onCutWallSplit={handleCutWallSplit}
+            onCutWallGap={handleCutWallGap}
+            openingGroupCodeMap={openingGroupCodeMap}
+            openingGroups={openingGroups}
+            openingPresets={openingPresets}
+            onApplyDimensionChoiceToOpenings={handleApplyDimensionChoiceToOpenings}
+            clipboard={clipboard}
+            pasteActive={pasteActive}
+            onStartPaste={handleStartPaste}
+            onCancelPaste={() => setPasteActive(false)}
+            onClearClipboard={handleClearClipboard}
+            onPasteOpeningAt={handlePasteOpeningAt}
+            onPasteWallsAt={handlePasteWallsAt}
             fitNonce={fitNonce}
           />
 
@@ -2837,6 +3340,23 @@ export default function App() {
           onChangeDefaultDoorVariant={handleChangeDefaultDoorVariant}
           openingDefaults={openingDefaults}
           onUpdateOpeningDefaults={handleUpdateOpeningDefaults}
+          openingGroups={openingGroups}
+          openingGroupCodeMap={openingGroupCodeMap}
+          openingPresets={openingPresets}
+          onAddOpeningPreset={handleAddOpeningPreset}
+          onDeleteOpeningPreset={handleDeleteOpeningPreset}
+          onPlaceOpeningPreset={handlePlaceOpeningPreset}
+          onApplyOpeningPresetToSelection={handleApplyOpeningPresetToSelection}
+          onAssignManualGroupToOpenings={handleAssignManualGroupToOpenings}
+          onApplyDimensionChoiceToOpenings={handleApplyDimensionChoiceToOpenings}
+          onSetOpeningGroupCode={handleSetOpeningGroupCode}
+          onSelectOpeningGroup={handleSelectOpeningGroup}
+          onCopyOpeningGroup={handleCopyOpeningGroup}
+          onApplyOpeningSizeToGroup={handleApplyOpeningSizeToGroup}
+          onCopySelection={handleCopySelection}
+          clipboard={clipboard}
+          onStartPaste={handleStartPaste}
+          onClearClipboard={handleClearClipboard}
           selectedLabel={selectedLabel}
           onUpdateLabel={handleUpdateLabel}
           onDeleteLabel={handleDeleteLabel}
@@ -2874,6 +3394,7 @@ export default function App() {
           onGenerateStructuralGridFromWalls={handleGenerateStructuralGridFromWalls}
           onAddGridLine={handleAddGridLine}
           onRemoveGridLine={handleRemoveGridLine}
+          onFlipGridAxis={handleFlipGridAxis}
           onSetGridBaySpacing={handleSetGridBaySpacing}
           onSetGridUniformSpacing={handleSetGridUniformSpacing}
           onClearStructuralGrid={handleClearStructuralGrid}

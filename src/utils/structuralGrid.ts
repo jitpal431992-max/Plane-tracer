@@ -16,7 +16,6 @@ import type {
 } from '../types/floorplan';
 import { detectClosedRooms, resolveRoomNameFromDrawing } from './geometry';
 
-const MAX_GRID_LINES_PER_AXIS = 16;
 const MIN_BAY_PX = 16;
 
 function defaultMakeId(prefix: string): string {
@@ -57,6 +56,8 @@ export function cloneStructuralGrid(grid?: StructuralGrid | null): StructuralGri
         : 3,
     verticalLines: (grid.verticalLines ?? []).map((l) => ({ ...l })),
     horizontalLines: (grid.horizontalLines ?? []).map((l) => ({ ...l })),
+    ...(grid.reverseVertical ? { reverseVertical: true } : {}),
+    ...(grid.reverseHorizontal ? { reverseHorizontal: true } : {}),
   };
 }
 
@@ -69,16 +70,52 @@ export function hasStructuralGridLines(grid?: StructuralGrid | null): boolean {
 export function sortAndOptionallyReindex(
   lines: GridAxisLine[],
   axis: 'vertical' | 'horizontal',
-  reindex = false
+  reindex = false,
+  reversed = false
 ): GridAxisLine[] {
   const sorted = [...lines]
     .sort((a, b) => a.positionPx - b.positionPx)
     .map((l) => ({ ...l }));
   if (!reindex) return sorted;
-  return sorted.map((line, idx) => ({
-    ...line,
-    label: axis === 'vertical' ? String(idx + 1) : indexToGridLetter(idx),
-  }));
+  return sorted.map((line, idx) => {
+    const labelIdx = reversed ? sorted.length - 1 - idx : idx;
+    return {
+      ...line,
+      label: axis === 'vertical' ? String(labelIdx + 1) : indexToGridLetter(labelIdx),
+    };
+  });
+}
+
+/**
+ * Flips the numbering/lettering direction along a structural grid axis:
+ * vertical toggles left-to-right (1..N) <-> right-to-left (N..1);
+ * horizontal toggles top-to-bottom (A..Z) <-> bottom-to-top (Z..A).
+ */
+export function flipGridAxisOrder(
+  grid: StructuralGrid,
+  axis: 'vertical' | 'horizontal'
+): StructuralGrid {
+  const next = cloneStructuralGrid(grid);
+  if (axis === 'vertical') {
+    const nextReversed = !next.reverseVertical;
+    next.reverseVertical = nextReversed ? true : undefined;
+    next.verticalLines = sortAndOptionallyReindex(
+      next.verticalLines,
+      'vertical',
+      true,
+      nextReversed
+    );
+  } else {
+    const nextReversed = !next.reverseHorizontal;
+    next.reverseHorizontal = nextReversed ? true : undefined;
+    next.horizontalLines = sortAndOptionallyReindex(
+      next.horizontalLines,
+      'horizontal',
+      true,
+      nextReversed
+    );
+  }
+  return next;
 }
 
 /**
@@ -132,16 +169,10 @@ export function generateStructuralGrid(
     maxY = Math.round(sheetSize.height * 0.9);
   }
 
-  // Clamp step slightly if bounds would produce too many grid lines
-  const maxSpan = Math.max(maxX - minX, maxY - minY);
-  if (maxSpan / stepPx > MAX_GRID_LINES_PER_AXIS - 1) {
-    stepPx = maxSpan / (MAX_GRID_LINES_PER_AXIS - 1);
-  }
-
   const sliverThresholdPx = Math.max(44, stepPx * 0.35);
 
   const verticalLines: GridAxisLine[] = [];
-  const xCount = Math.max(2, Math.min(MAX_GRID_LINES_PER_AXIS, Math.ceil((maxX - minX) / stepPx) + 1));
+  const xCount = Math.max(2, Math.ceil((maxX - minX) / stepPx) + 1);
   for (let i = 0; i < xCount; i++) {
     const pos = Math.round(minX + i * stepPx);
     if (pos > sheetSize.width + 2) break;
@@ -157,7 +188,7 @@ export function generateStructuralGrid(
     const rem = maxX - verticalLines[lastIdx].positionPx;
     if (rem > 4) {
       const snappedMaxX = Math.round(Math.min(sheetSize.width, maxX));
-      if (rem < sliverThresholdPx || verticalLines.length >= MAX_GRID_LINES_PER_AXIS) {
+      if (rem < sliverThresholdPx) {
         verticalLines[lastIdx] = { ...verticalLines[lastIdx], positionPx: snappedMaxX };
       } else {
         verticalLines.push({
@@ -170,7 +201,7 @@ export function generateStructuralGrid(
   }
 
   const horizontalLines: GridAxisLine[] = [];
-  const yCount = Math.max(2, Math.min(MAX_GRID_LINES_PER_AXIS, Math.ceil((maxY - minY) / stepPx) + 1));
+  const yCount = Math.max(2, Math.ceil((maxY - minY) / stepPx) + 1);
   for (let i = 0; i < yCount; i++) {
     const pos = Math.round(minY + i * stepPx);
     if (pos > sheetSize.height + 2) break;
@@ -185,7 +216,7 @@ export function generateStructuralGrid(
     const rem = maxY - horizontalLines[lastIdx].positionPx;
     if (rem > 4) {
       const snappedMaxY = Math.round(Math.min(sheetSize.height, maxY));
-      if (rem < sliverThresholdPx || horizontalLines.length >= MAX_GRID_LINES_PER_AXIS) {
+      if (rem < sliverThresholdPx) {
         horizontalLines[lastIdx] = { ...horizontalLines[lastIdx], positionPx: snappedMaxY };
       } else {
         horizontalLines.push({
@@ -261,8 +292,8 @@ export function generateGridFromOuterWalls(
     }
   }
 
-  const clusteredX = clusterAxisPositions(xs, 14).slice(0, MAX_GRID_LINES_PER_AXIS);
-  const clusteredY = clusterAxisPositions(ys, 14).slice(0, MAX_GRID_LINES_PER_AXIS);
+  const clusteredX = clusterAxisPositions(xs, 14);
+  const clusteredY = clusterAxisPositions(ys, 14);
 
   if (clusteredX.length === 0 && clusteredY.length === 0) {
     return generateStructuralGrid(
@@ -299,7 +330,6 @@ export function addGridLine(
 ): StructuralGrid {
   const next = cloneStructuralGrid(grid);
   const lines = axis === 'vertical' ? next.verticalLines : next.horizontalLines;
-  if (lines.length >= MAX_GRID_LINES_PER_AXIS) return next;
 
   const limit = axis === 'vertical' ? sheetSize.width : sheetSize.height;
   const stepPx = Math.max(MIN_BAY_PX, next.defaultSpacingMeters * Math.max(10, pxPerMeter));
@@ -317,6 +347,8 @@ export function addGridLine(
         : Math.min(limit, Math.round(sorted[sorted.length - 1].positionPx + 24));
   }
 
+  const reversed =
+    axis === 'vertical' ? Boolean(next.reverseVertical) : Boolean(next.reverseHorizontal);
   const newLine: GridAxisLine = {
     id: makeId(axis === 'vertical' ? 'gcol' : 'grow'),
     label: axis === 'vertical' ? String(sorted.length + 1) : indexToGridLetter(sorted.length),
@@ -325,9 +357,9 @@ export function addGridLine(
 
   next.enabled = true;
   if (axis === 'vertical') {
-    next.verticalLines = [...sorted, newLine];
+    next.verticalLines = sortAndOptionallyReindex([...sorted, newLine], 'vertical', true, reversed);
   } else {
-    next.horizontalLines = [...sorted, newLine];
+    next.horizontalLines = sortAndOptionallyReindex([...sorted, newLine], 'horizontal', true, reversed);
   }
   return next;
 }
@@ -341,10 +373,20 @@ export function removeGridLine(
   const next = cloneStructuralGrid(grid);
   if (axis === 'vertical') {
     const filtered = next.verticalLines.filter((l) => l.id !== lineId);
-    next.verticalLines = sortAndOptionallyReindex(filtered, 'vertical', reindex);
+    next.verticalLines = sortAndOptionallyReindex(
+      filtered,
+      'vertical',
+      reindex,
+      Boolean(next.reverseVertical)
+    );
   } else {
     const filtered = next.horizontalLines.filter((l) => l.id !== lineId);
-    next.horizontalLines = sortAndOptionallyReindex(filtered, 'horizontal', reindex);
+    next.horizontalLines = sortAndOptionallyReindex(
+      filtered,
+      'horizontal',
+      reindex,
+      Boolean(next.reverseHorizontal)
+    );
   }
   return next;
 }
@@ -818,21 +860,32 @@ function findAxisSpanIndices(
   return [startIdx, endIdx];
 }
 
-function formatAxisLabelSpan(lines: GridAxisLine[], range: [number, number] | null): {
+function formatAxisLabelSpan(
+  lines: GridAxisLine[],
+  range: [number, number] | null,
+  reversed = false
+): {
   text: string;
   labels: string[];
 } {
   if (!range || lines.length === 0) return { text: '', labels: [] };
   const [a, b] = range;
-  const first = lines[a]?.label ?? '';
-  const last = lines[b]?.label ?? '';
-  if (!first) return { text: '', labels: [] };
-  if (a === b || first === last) {
-    return { text: first, labels: [first] };
+  const startLabel = lines[a]?.label ?? '';
+  const endLabel = lines[b]?.label ?? '';
+  if (!startLabel) return { text: '', labels: [] };
+  if (a === b || startLabel === endLabel) {
+    return { text: startLabel, labels: [startLabel] };
+  }
+  const slice = lines.slice(a, b + 1).map((l) => l.label);
+  if (reversed) {
+    return {
+      text: `${endLabel}–${startLabel}`,
+      labels: slice.reverse(),
+    };
   }
   return {
-    text: `${first}–${last}`,
-    labels: lines.slice(a, b + 1).map((l) => l.label),
+    text: `${startLabel}–${endLabel}`,
+    labels: slice,
   };
 }
 
@@ -862,8 +915,8 @@ export function computeRoomGridAddress(
   const colRange = findAxisSpanIndices(cols, bounds.minX, bounds.maxX, tolPx);
   const rowRange = findAxisSpanIndices(rows, bounds.minY, bounds.maxY, tolPx);
 
-  const colFmt = formatAxisLabelSpan(cols, colRange);
-  const rowFmt = formatAxisLabelSpan(rows, rowRange);
+  const colFmt = formatAxisLabelSpan(cols, colRange, Boolean(grid.reverseVertical));
+  const rowFmt = formatAxisLabelSpan(rows, rowRange, Boolean(grid.reverseHorizontal));
 
   const parts: string[] = [];
   if (colFmt.text) parts.push(colFmt.text);

@@ -6,8 +6,10 @@ import {
   ArrowRight,
   ArrowUp,
   Compass,
+  Copy,
   Crosshair,
   Lock,
+  Plus,
   RotateCcw,
   RotateCw,
   Ruler,
@@ -26,7 +28,9 @@ import type {
   LayerSettings,
   ManualDimension,
   OpeningDefaults,
+  OpeningGroupSummary,
   OpeningKind,
+  OpeningPreset,
   PartitionHvacSpan,
   PlanLabel,
   Point,
@@ -39,8 +43,14 @@ import type {
   WallLineWeights,
   WallOpening,
   WallSegment,
+  WorkspaceClipboard,
 } from '../types/floorplan';
 import { StructuralGridPanel } from './StructuralGridPanel';
+import {
+  buildOpeningDimensionChoices,
+  formatUnitDecimal,
+  type OpeningDimensionChoice,
+} from '../utils/wallOpsAndGroups';
 import {
   COMPASS_DIRECTIONS,
   computeAreaMeasurementMetrics,
@@ -102,6 +112,26 @@ interface InspectorPanelProps {
   onChangeDefaultDoorVariant: (variant: DoorVariant) => void;
   openingDefaults: OpeningDefaults;
   onUpdateOpeningDefaults: (patch: Partial<OpeningDefaults>) => void;
+  openingGroups: OpeningGroupSummary[];
+  openingGroupCodeMap: Map<string, string>;
+  openingPresets: OpeningPreset[];
+  onAddOpeningPreset: (preset: Omit<OpeningPreset, 'id'>) => void;
+  onDeleteOpeningPreset: (presetId: string) => void;
+  onPlaceOpeningPreset: (preset: OpeningPreset) => void;
+  onApplyOpeningPresetToSelection: (preset: OpeningPreset) => void;
+  onAssignManualGroupToOpenings: (openingIds: string[], code: string) => void;
+  onApplyDimensionChoiceToOpenings: (
+    openingIds: string[],
+    choice: OpeningDimensionChoice
+  ) => void;
+  onSetOpeningGroupCode: (signature: string, code: string) => void;
+  onSelectOpeningGroup: (openingIds: string[]) => void;
+  onCopyOpeningGroup: (signature: string) => void;
+  onApplyOpeningSizeToGroup: (opening: WallOpening) => void;
+  onCopySelection: () => void;
+  clipboard: WorkspaceClipboard | null;
+  onStartPaste: () => void;
+  onClearClipboard: () => void;
   selectedLabel: PlanLabel | null;
   onUpdateLabel: (id: string, patch: Partial<PlanLabel>) => void;
   onDeleteLabel: (id: string) => void;
@@ -137,6 +167,7 @@ interface InspectorPanelProps {
   onGenerateStructuralGridFromWalls: () => void;
   onAddGridLine: (axis: 'vertical' | 'horizontal') => void;
   onRemoveGridLine: (axis: 'vertical' | 'horizontal', lineId: string) => void;
+  onFlipGridAxis: (axis: 'vertical' | 'horizontal') => void;
   onSetGridBaySpacing: (
     axis: 'vertical' | 'horizontal',
     bayIndex: number,
@@ -193,6 +224,23 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onChangeDefaultDoorVariant,
   openingDefaults,
   onUpdateOpeningDefaults,
+  openingGroups,
+  openingGroupCodeMap,
+  openingPresets,
+  onAddOpeningPreset,
+  onDeleteOpeningPreset,
+  onPlaceOpeningPreset,
+  onApplyOpeningPresetToSelection,
+  onAssignManualGroupToOpenings,
+  onApplyDimensionChoiceToOpenings,
+  onSetOpeningGroupCode,
+  onSelectOpeningGroup,
+  onCopyOpeningGroup,
+  onApplyOpeningSizeToGroup,
+  onCopySelection,
+  clipboard,
+  onStartPaste,
+  onClearClipboard,
   selectedLabel,
   onUpdateLabel,
   onDeleteLabel,
@@ -228,6 +276,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onGenerateStructuralGridFromWalls,
   onAddGridLine,
   onRemoveGridLine,
+  onFlipGridAxis,
   onSetGridBaySpacing,
   onSetGridUniformSpacing,
   onClearStructuralGrid,
@@ -238,12 +287,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onJumpToRoomOnFloor,
   widthPx = 468,
 }) => {
-  const formatUnitInput = (meters: number, unit: UnitType) => {
-    const val = metersToUnit(meters, unit);
-    return unit === 'm' || unit === 'ft'
-      ? val.toFixed(2)
-      : Math.round(val).toString();
-  };
+  const formatUnitInput = (meters: number, unit: UnitType) =>
+    formatUnitDecimal(meters, unit);
 
   const [lengthInput, setLengthInput] = useState('');
   const [openingWidthInput, setOpeningWidthInput] = useState('');
@@ -254,6 +299,14 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const [defaultWindowWidthDraft, setDefaultWindowWidthDraft] = useState('');
   const [defaultWindowHeightDraft, setDefaultWindowHeightDraft] = useState('');
   const [defaultWindowSillDraft, setDefaultWindowSillDraft] = useState('');
+  const [showNewPresetForm, setShowNewPresetForm] = useState(false);
+  const [presetKind, setPresetKind] = useState<OpeningKind>('window');
+  const [presetCodeDraft, setPresetCodeDraft] = useState('');
+  const [presetWidthDraft, setPresetWidthDraft] = useState('1.2');
+  const [presetHeightDraft, setPresetHeightDraft] = useState('1.2');
+  const [presetSillDraft, setPresetSillDraft] = useState('0.9');
+  const [presetDoorVariant, setPresetDoorVariant] = useState<DoorVariant>('single');
+  const [manualGroupDraft, setManualGroupDraft] = useState('');
   const [pointXInput, setPointXInput] = useState('');
   const [pointYInput, setPointYInput] = useState('');
   const [compassDragging, setCompassDragging] = useState(false);
@@ -301,6 +354,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     setOpeningSillInput(
       formatUnitInput(selectedOpening.sillHeightMeters ?? 0.9, calibration.unit)
     );
+    setManualGroupDraft(selectedOpening.manualGroupCode ?? '');
   }, [selectedOpening, calibration.unit]);
 
   useEffect(() => {
@@ -365,15 +419,15 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
     const parsedW = parseFloat(openingWidthInput);
     if (Number.isFinite(parsedW) && parsedW > 0) {
       patch.widthMeters = Math.max(
-        0.3,
-        Math.min(6, unitToMeters(parsedW, calibration.unit))
+        0.1,
+        Math.min(12, Math.round(unitToMeters(parsedW, calibration.unit) * 1000) / 1000)
       );
     }
     const parsedH = parseFloat(openingHeightInput);
     if (Number.isFinite(parsedH) && parsedH > 0) {
       patch.heightMeters = Math.max(
-        0.3,
-        Math.min(4, unitToMeters(parsedH, calibration.unit))
+        0.1,
+        Math.min(6, Math.round(unitToMeters(parsedH, calibration.unit) * 1000) / 1000)
       );
     }
     if (selectedOpening.kind === 'window') {
@@ -381,13 +435,60 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
       if (Number.isFinite(parsedS) && parsedS >= 0) {
         patch.sillHeightMeters = Math.max(
           0,
-          Math.min(3, unitToMeters(parsedS, calibration.unit))
+          Math.min(4, Math.round(unitToMeters(parsedS, calibration.unit) * 1000) / 1000)
         );
       }
     }
     if (Object.keys(patch).length > 0) {
       onUpdateOpening(selectedOpening.id, patch);
     }
+  };
+
+  const windowGroups = openingGroups.filter((g) => g.kind === 'window');
+  const doorGroups = openingGroups.filter((g) => g.kind === 'door');
+  const windowPresets = openingPresets.filter((p) => p.kind === 'window');
+  const doorPresets = openingPresets.filter((p) => p.kind === 'door');
+
+  const windowGroupCodes = Array.from(
+    new Set([...windowPresets.map((p) => p.code), ...windowGroups.map((g) => g.code)])
+  );
+  const doorGroupCodes = Array.from(
+    new Set([...doorPresets.map((p) => p.code), ...doorGroups.map((g) => g.code)])
+  );
+  const allExistingGroupCodes = Array.from(new Set([...windowGroupCodes, ...doorGroupCodes]));
+
+  const openNewPresetFormFor = (kind: OpeningKind) => {
+    setPresetKind(kind);
+    const defaultW = kind === 'door' ? openingDefaults.doorWidthMeters : openingDefaults.windowWidthMeters;
+    const defaultH = kind === 'door' ? openingDefaults.doorHeightMeters : openingDefaults.windowHeightMeters;
+    const defaultS = openingDefaults.windowSillMeters;
+    setPresetCodeDraft(kind === 'door' ? `D-${openingPresets.filter((p) => p.kind === 'door').length + 1}` : `W-${openingPresets.filter((p) => p.kind === 'window').length + 1}`);
+    setPresetWidthDraft(formatUnitDecimal(defaultW, calibration.unit));
+    setPresetHeightDraft(formatUnitDecimal(defaultH, calibration.unit));
+    setPresetSillDraft(formatUnitDecimal(defaultS, calibration.unit));
+    setPresetDoorVariant(defaultDoorVariant);
+    setShowNewPresetForm(true);
+  };
+
+  const handleSaveNewPreset = (e: React.FormEvent) => {
+    e.preventDefault();
+    const w = parseFloat(presetWidthDraft);
+    const h = parseFloat(presetHeightDraft);
+    const s = parseFloat(presetSillDraft);
+    const code = presetCodeDraft.trim();
+    if (!code || !Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0) return;
+    onAddOpeningPreset({
+      code,
+      kind: presetKind,
+      widthMeters: unitToMeters(w, calibration.unit),
+      heightMeters: unitToMeters(h, calibration.unit),
+      sillHeightMeters:
+        presetKind === 'window' && Number.isFinite(s) && s >= 0
+          ? unitToMeters(s, calibration.unit)
+          : 0,
+      doorVariant: presetKind === 'door' ? presetDoorVariant : undefined,
+    });
+    setShowNewPresetForm(false);
   };
 
   const updateNorthFromDialEvent = (
@@ -1125,6 +1226,432 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </tbody>
           </table>
         </div>
+
+        {/* Separate Window & Door Dimension Grouping Schedules */}
+        <div
+          data-testid="opening-groups-panel"
+          className="space-y-2.5 pt-1"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-xs font-semibold text-slate-900 whitespace-nowrap">
+              Opening Type Schedule
+            </h3>
+            <span className="text-[10px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
+              {windowGroups.length}W · {doorGroups.length}D
+            </span>
+          </div>
+
+          <datalist id="opening-group-codes-datalist">
+            {allExistingGroupCodes.map((code) => (
+              <option key={code} value={code} />
+            ))}
+          </datalist>
+          <datalist id="window-group-codes-datalist">
+            {windowGroupCodes.map((code) => (
+              <option key={code} value={code} />
+            ))}
+          </datalist>
+          <datalist id="door-group-codes-datalist">
+            {doorGroupCodes.map((code) => (
+              <option key={code} value={code} />
+            ))}
+          </datalist>
+
+          {(['window', 'door'] as OpeningKind[]).map((kind) => {
+            const isDoor = kind === 'door';
+            const sectionPresets = isDoor ? doorPresets : windowPresets;
+            const sectionGroups = isDoor ? doorGroups : windowGroups;
+            const sectionQty = sectionGroups.reduce((sum, g) => sum + g.count, 0);
+            const showFormHere = showNewPresetForm && presetKind === kind;
+
+            return (
+              <div
+                key={kind}
+                data-testid={`${kind}-groups-section`}
+                className={`border rounded-md p-2 space-y-1.5 ${
+                  isDoor
+                    ? 'border-slate-200 bg-slate-50/40'
+                    : 'border-sky-200/80 bg-sky-50/25'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-baseline gap-1.5 min-w-0">
+                    <span
+                      className={`text-[11px] font-semibold whitespace-nowrap ${
+                        isDoor ? 'text-slate-900' : 'text-sky-900'
+                      }`}
+                    >
+                      {isDoor ? 'Door Groups' : 'Window Groups'}
+                    </span>
+                    <span className="text-[10px] font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                      {sectionGroups.length} grp · {sectionQty} qty
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid={`add-${kind}-preset-btn`}
+                    onClick={() =>
+                      showFormHere ? setShowNewPresetForm(false) : openNewPresetFormFor(kind)
+                    }
+                    data-tooltip={`Create a custom reusable ${kind} type with up to 3 decimals`}
+                    className={`inline-flex items-center gap-0.5 px-2 py-0.5 text-[10px] font-medium border rounded whitespace-nowrap shrink-0 cursor-pointer ${
+                      isDoor
+                        ? 'text-slate-800 bg-white border-slate-300 hover:bg-slate-100'
+                        : 'text-sky-800 bg-white border-sky-200 hover:bg-sky-50'
+                    }`}
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>{showFormHere ? 'Close' : isDoor ? 'New Door' : 'New Window'}</span>
+                  </button>
+                </div>
+
+                {showFormHere && (
+                  <form
+                    data-testid="new-opening-preset-form"
+                    onSubmit={handleSaveNewPreset}
+                    className="border border-blue-200 bg-white rounded-md p-2 space-y-2"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-semibold rounded capitalize shrink-0 ${
+                          isDoor
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-sky-700 text-white'
+                        }`}
+                      >
+                        {kind}
+                      </span>
+                      <input
+                        type="text"
+                        required
+                        maxLength={12}
+                        aria-label={`Custom ${kind} preset code`}
+                        data-testid="preset-code-input"
+                        value={presetCodeDraft}
+                        onChange={(e) => setPresetCodeDraft(e.target.value)}
+                        placeholder={isDoor ? 'Code (e.g. D-Main)' : 'Code (e.g. W-Bay)'}
+                        className="flex-1 min-w-0 px-2 py-0.5 text-[11px] font-mono font-semibold bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <div>
+                        <label htmlFor="preset-width-input" className="block text-[10px] text-slate-600 mb-0.5">
+                          W ({calibration.unit})
+                        </label>
+                        <input
+                          id="preset-width-input"
+                          data-testid="preset-width-input"
+                          type="number"
+                          step="any"
+                          min="0.001"
+                          required
+                          value={presetWidthDraft}
+                          onChange={(e) => setPresetWidthDraft(e.target.value)}
+                          className="w-full px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="preset-height-input" className="block text-[10px] text-slate-600 mb-0.5">
+                          H ({calibration.unit})
+                        </label>
+                        <input
+                          id="preset-height-input"
+                          data-testid="preset-height-input"
+                          type="number"
+                          step="any"
+                          min="0.001"
+                          required
+                          value={presetHeightDraft}
+                          onChange={(e) => setPresetHeightDraft(e.target.value)}
+                          className="w-full px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                      </div>
+                      {kind === 'window' ? (
+                        <div>
+                          <label htmlFor="preset-sill-input" className="block text-[10px] text-slate-600 mb-0.5">
+                            Sill ({calibration.unit})
+                          </label>
+                          <input
+                            id="preset-sill-input"
+                            data-testid="preset-sill-input"
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={presetSillDraft}
+                            onChange={(e) => setPresetSillDraft(e.target.value)}
+                            className="w-full px-1.5 py-0.5 text-[11px] font-mono tabular-nums bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                          />
+                        </div>
+                      ) : (
+                        <div>
+                          <span className="block text-[10px] text-slate-600 mb-0.5">Leaf</span>
+                          <select
+                            aria-label="Preset door variant"
+                            value={presetDoorVariant}
+                            onChange={(e) => setPresetDoorVariant(e.target.value as DoorVariant)}
+                            className="w-full px-1 py-0.5 text-[11px] bg-white border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                          >
+                            <option value="single">Single</option>
+                            <option value="double">Double</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPresetForm(false)}
+                        data-tooltip="Cancel creating this custom opening preset"
+                        className="px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        data-testid="save-opening-preset-btn"
+                        data-tooltip={`Save this reusable ${kind} type preset across all floors`}
+                        className="px-2.5 py-0.5 text-[10px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                      >
+                        Save Type
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {sectionPresets.length > 0 && (
+                  <div
+                    data-testid={`${kind}-presets-list`}
+                    className="border border-slate-200 rounded divide-y divide-slate-100 bg-white"
+                  >
+                    {sectionPresets.map((preset) => (
+                      <div
+                        key={preset.id}
+                        data-testid={`opening-preset-item-${preset.code}`}
+                        className="flex items-center justify-between gap-2 px-2 py-1 text-[11px]"
+                      >
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span
+                            className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold border shrink-0 ${
+                              isDoor
+                                ? 'bg-slate-50 text-slate-900 border-slate-300'
+                                : 'bg-sky-50 text-sky-800 border-sky-200'
+                            }`}
+                          >
+                            {preset.code}
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-700 truncate">
+                            {formatUnitDecimal(preset.widthMeters, calibration.unit)}×
+                            {formatUnitDecimal(preset.heightMeters, calibration.unit)} {calibration.unit}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {selectedOpeningIds.length > 0 && (
+                            <button
+                              type="button"
+                              data-testid={`preset-apply-${preset.code}`}
+                              onClick={() => onApplyOpeningPresetToSelection(preset)}
+                              data-tooltip={`Apply ${preset.code} dimensions and group to selected opening(s)`}
+                              className="px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded cursor-pointer whitespace-nowrap"
+                            >
+                              Apply
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`preset-place-${preset.code}`}
+                            onClick={() => onPlaceOpeningPreset(preset)}
+                            data-tooltip={`Place ${preset.code} directly onto any wall on this floor`}
+                            className="px-1.5 py-0.5 text-[10px] font-medium text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 rounded cursor-pointer whitespace-nowrap"
+                          >
+                            Place
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete preset ${preset.code}`}
+                            onClick={() => onDeleteOpeningPreset(preset.id)}
+                            data-tooltip={`Delete custom preset ${preset.code}`}
+                            className="p-0.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div
+                  data-testid={`${kind}-groups-table`}
+                  className="border border-slate-200 rounded overflow-hidden bg-white"
+                >
+                  <table className="w-full text-[11px] border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                        <th scope="col" className="text-left font-medium px-2 py-1 whitespace-nowrap">
+                          Code
+                        </th>
+                        <th scope="col" className="text-left font-medium px-1.5 py-1">
+                          Size ({calibration.unit})
+                        </th>
+                        <th scope="col" className="text-right font-medium px-1.5 py-1 whitespace-nowrap">
+                          Qty
+                        </th>
+                        <th scope="col" className="text-right font-medium px-1.5 py-1 whitespace-nowrap">
+                          Area
+                        </th>
+                        <th scope="col" className="text-right font-medium px-2 py-1 whitespace-nowrap">
+                          Actions
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {sectionGroups.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-2.5 py-2 text-center text-slate-500">
+                            {isDoor
+                              ? 'No doors placed yet.'
+                              : 'No windows placed yet.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        sectionGroups.map((grp) => {
+                          const isMixed = Boolean(grp.distinctSizes && grp.distinctSizes.length > 1);
+                          return (
+                            <tr
+                              key={grp.signature}
+                              data-testid={`opening-group-row-${kind}-${grp.code}`}
+                              className="hover:bg-slate-50"
+                            >
+                              <td className="px-2 py-1.5 whitespace-nowrap">
+                                <input
+                                  type="text"
+                                  aria-label={`Group code for ${grp.kind} ${formatUnitDecimal(grp.widthMeters, calibration.unit)}${calibration.unit}`}
+                                  data-testid={`opening-group-code-input-${grp.signature}`}
+                                  defaultValue={grp.code}
+                                  key={`${grp.signature}-${grp.code}`}
+                                  onBlur={(e) => {
+                                    const trimmed = e.target.value.trim();
+                                    if (trimmed !== grp.code) {
+                                      if (grp.isManualGroup) {
+                                        onAssignManualGroupToOpenings(grp.openingIds, trimmed);
+                                      } else {
+                                        onSetOpeningGroupCode(grp.signature, trimmed);
+                                      }
+                                    }
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      (e.target as HTMLInputElement).blur();
+                                    }
+                                  }}
+                                  className={`w-14 px-1.5 py-0.5 text-[11px] font-mono font-semibold border rounded focus:outline-none focus:ring-1 focus:ring-blue-600 ${
+                                    isDoor
+                                      ? 'text-slate-900 border-slate-300 bg-slate-50'
+                                      : 'text-sky-800 border-sky-200 bg-sky-50/70'
+                                  }`}
+                                />
+                              </td>
+                              <td className="px-1.5 py-1.5 min-w-0">
+                                {isMixed && grp.distinctSizes ? (
+                                  <>
+                                    <span className="block font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                                      {grp.distinctSizes.length} sizes
+                                    </span>
+                                    <span className="block text-[10px] font-mono tabular-nums text-slate-500 truncate">
+                                      {grp.distinctSizes
+                                        .map(
+                                          (s) =>
+                                            `${formatUnitDecimal(s.widthMeters, calibration.unit)}×${formatUnitDecimal(s.heightMeters, calibration.unit)}`
+                                        )
+                                        .join(', ')}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="block font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                                      {formatUnitDecimal(grp.widthMeters, calibration.unit)}×
+                                      {formatUnitDecimal(grp.heightMeters, calibration.unit)}
+                                    </span>
+                                    <span className="block text-[10px] text-slate-500 truncate">
+                                      {grp.isManualGroup ? 'Manual · ' : ''}
+                                      {isDoor
+                                        ? grp.doorVariant === 'double'
+                                          ? 'Double leaf'
+                                          : 'Single leaf'
+                                        : `Sill ${formatUnitDecimal(grp.sillHeightMeters, calibration.unit)}`}
+                                    </span>
+                                  </>
+                                )}
+                              </td>
+                              <td className="px-1.5 py-1.5 text-right font-mono tabular-nums font-semibold text-slate-800 whitespace-nowrap">
+                                {grp.count}
+                              </td>
+                              <td className="px-1.5 py-1.5 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                {formatArea(grp.totalAreaSqM, calibration.unit)}
+                              </td>
+                              <td className="px-2 py-1.5 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    data-testid={`opening-group-select-${kind}-${grp.code}`}
+                                    onClick={() => onSelectOpeningGroup(grp.openingIds)}
+                                    data-tooltip={`Select all ${grp.count} ${grp.code} ${kind}s on this floor`}
+                                    className="px-1.5 py-0.5 text-[10px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded cursor-pointer"
+                                  >
+                                    Sel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`opening-group-copy-${kind}-${grp.code}`}
+                                    onClick={() => onCopyOpeningGroup(grp.signature)}
+                                    data-tooltip={`Copy ${grp.code} template and click any wall to paste matching ${kind}s`}
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50/70 border border-blue-200 hover:bg-blue-100/70 rounded cursor-pointer"
+                                  >
+                                    <Copy className="w-2.5 h-2.5" />
+                                    <span>Copy</span>
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })}
+          {clipboard && (
+            <div className="flex items-center justify-between gap-2 text-[11px] bg-blue-50/60 border border-blue-200 rounded px-2 py-1">
+              <span className="font-mono text-slate-700 truncate">
+                {clipboard.type === 'opening'
+                  ? `Clipboard: ${clipboard.groupCode} (${formatUnitDecimal(clipboard.widthMeters, calibration.unit)}${calibration.unit})`
+                  : `Clipboard: ${clipboard.walls.length}w · ${clipboard.openings.length} op`}
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={onStartPaste}
+                  data-tooltip="Enter paste mode to place the copied item on the active floor (Ctrl+V)"
+                  className="px-1.5 py-0.5 text-[10px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer"
+                >
+                  Paste
+                </button>
+                <button
+                  type="button"
+                  onClick={onClearClipboard}
+                  data-tooltip="Clear the workspace clipboard"
+                  className="px-1 py-0.5 text-[10px] text-slate-500 hover:text-red-600 cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Selected Room Card (synced from table row or canvas room click) */}
@@ -1413,17 +1940,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 {selectedOpeningIds.length} opening{selectedOpeningIds.length === 1 ? '' : 's'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={onDeleteSelectedGroup}
-              aria-label="Delete selected group"
-              data-tooltip="Remove all currently selected walls and openings"
-              data-shortcut="Del"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 rounded-md hover:bg-red-700 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete All</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="copy-selected-group-btn"
+                onClick={onCopySelection}
+                data-tooltip="Copy selected walls and their hosted doors/windows to paste on this or another floor (Ctrl+C)"
+                data-shortcut="Ctrl+C"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 rounded-md hover:bg-blue-50 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy</span>
+              </button>
+              <button
+                type="button"
+                onClick={onDeleteSelectedGroup}
+                aria-label="Delete selected group"
+                data-tooltip="Remove all currently selected walls and openings"
+                data-shortcut="Del"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-red-600 rounded-md hover:bg-red-700 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete All</span>
+              </button>
+            </div>
           </div>
 
           {selectedWallIds.length > 0 && (
@@ -1492,6 +2032,39 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           )}
 
+          {selectedOpeningIds.length > 0 && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onAssignManualGroupToOpenings(selectedOpeningIds, manualGroupDraft);
+              }}
+              className="flex items-center gap-1.5 bg-white border border-blue-200 rounded px-2 py-1.5"
+            >
+              <span className="text-[11px] text-slate-600 whitespace-nowrap shrink-0">
+                Group
+              </span>
+              <input
+                type="text"
+                list="opening-group-codes-datalist"
+                maxLength={12}
+                aria-label="Assign manual group to selected openings"
+                data-testid="multi-select-manual-group-input"
+                value={manualGroupDraft}
+                onChange={(e) => setManualGroupDraft(e.target.value)}
+                placeholder="e.g. G-Main"
+                className="flex-1 min-w-0 px-1.5 py-0.5 text-[11px] font-mono bg-slate-50 border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+              />
+              <button
+                type="submit"
+                data-testid="multi-select-assign-group-btn"
+                data-tooltip="Assign all selected openings to this group code (even if dimensions differ)"
+                className="px-2 py-0.5 text-[10px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded whitespace-nowrap cursor-pointer"
+              >
+                Assign
+              </button>
+            </form>
+          )}
+
           <button
             type="button"
             onClick={onClearSelection}
@@ -1528,17 +2101,30 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                   : ''}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onDeleteWall(selectedWall.id)}
-              aria-label="Delete selected wall"
-              data-tooltip="Delete this wall segment and any openings hosted on it"
-              data-shortcut="Del"
-              className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="copy-selected-wall-btn"
+                onClick={onCopySelection}
+                data-tooltip="Copy this wall segment and any hosted doors/windows to paste on this or another floor (Ctrl+C)"
+                data-shortcut="Ctrl+C"
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeleteWall(selectedWall.id)}
+                aria-label="Delete selected wall"
+                data-tooltip="Delete this wall segment and any openings hosted on it"
+                data-shortcut="Del"
+                className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
@@ -2186,18 +2772,177 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 );
               })()}
             </div>
-            <button
-              type="button"
-              onClick={() => onDeleteOpening(selectedOpening.id)}
-              aria-label="Delete selected opening"
-              data-tooltip="Remove this door or window opening from the wall"
-              data-shortcut="Del"
-              className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              <span>Delete</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="copy-selected-opening-btn"
+                onClick={onCopySelection}
+                data-tooltip="Copy this opening template to paste onto any wall or floor (Ctrl+C)"
+                data-shortcut="Ctrl+C"
+                className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onDeleteOpening(selectedOpening.id)}
+                aria-label="Delete selected opening"
+                data-tooltip="Remove this door or window opening from the wall"
+                data-shortcut="Del"
+                className="inline-flex items-center gap-1 text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            </div>
           </div>
+
+          {(() => {
+            const grp = openingGroups.find((g) =>
+              g.openingIds.includes(selectedOpening.id)
+            );
+            const code =
+              openingGroupCodeMap.get(selectedOpening.id) ?? grp?.code ?? '';
+            const dimChoices = buildOpeningDimensionChoices(
+              selectedOpening.kind,
+              openingGroups,
+              openingPresets,
+              calibration.unit
+            );
+            return (
+              <div className="space-y-1.5">
+                {dimChoices.length > 0 && (
+                  <div className="bg-white border border-blue-200 rounded px-2 py-1.5 space-y-1">
+                    <label
+                      htmlFor="selected-opening-group-size-select"
+                      className="block text-[10px] font-medium text-slate-600"
+                    >
+                      Set dimensions from group / preset
+                    </label>
+                    <select
+                      id="selected-opening-group-size-select"
+                      data-testid="selected-opening-group-size-select"
+                      value=""
+                      onChange={(e) => {
+                        const chosen = dimChoices.find((c) => c.key === e.target.value);
+                        if (chosen) {
+                          onApplyDimensionChoiceToOpenings([selectedOpening.id], chosen);
+                        }
+                      }}
+                      className="w-full px-1.5 py-1 text-[11px] font-mono bg-slate-50 border border-slate-300 rounded text-slate-900 focus:outline-none focus:ring-1 focus:ring-blue-600 cursor-pointer"
+                    >
+                      <option value="">
+                        Choose {selectedOpening.kind} size from group...
+                      </option>
+                      {dimChoices.map((c) => (
+                        <option key={c.key} value={c.key}>
+                          {c.label}
+                          {c.source === 'preset' ? ' ★' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {grp && (
+                  <div className="bg-white border border-slate-200 rounded px-2 py-1.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[11px] text-slate-600 whitespace-nowrap">
+                          Group code
+                        </span>
+                        <input
+                          type="text"
+                          list="opening-group-codes-datalist"
+                          aria-label="Edit opening group code"
+                          data-testid="selected-opening-group-code-input"
+                          defaultValue={code}
+                          key={`${grp.signature}-${code}`}
+                          onBlur={(e) => {
+                            const nextVal = e.target.value.trim();
+                            if (nextVal !== code) {
+                              if (grp.isManualGroup) {
+                                onAssignManualGroupToOpenings(grp.openingIds, nextVal);
+                              } else {
+                                onSetOpeningGroupCode(grp.signature, nextVal);
+                              }
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              (e.target as HTMLInputElement).blur();
+                            }
+                          }}
+                          className="w-16 px-1.5 py-0.5 text-[11px] font-mono font-semibold text-slate-900 border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                        />
+                        <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap">
+                          ×{grp.count}
+                        </span>
+                      </div>
+                      {grp.count > 1 && (
+                        <button
+                          type="button"
+                          data-testid="apply-opening-size-group-btn"
+                          onClick={() => onApplyOpeningSizeToGroup(selectedOpening)}
+                          data-tooltip={`Sync this size across all ${grp.count} ${code} openings`}
+                          className="px-2 py-0.5 text-[10px] font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded whitespace-nowrap cursor-pointer"
+                        >
+                          Apply to group
+                        </button>
+                      )}
+                    </div>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onAssignManualGroupToOpenings([selectedOpening.id], manualGroupDraft);
+                      }}
+                      className="flex items-center gap-1.5 pt-1 border-t border-slate-100"
+                    >
+                      <input
+                        type="text"
+                        list={
+                          selectedOpening.kind === 'door'
+                            ? 'door-group-codes-datalist'
+                            : 'window-group-codes-datalist'
+                        }
+                        maxLength={12}
+                        aria-label={`Manually assign this ${selectedOpening.kind} to a custom group`}
+                        data-testid="manual-group-assign-input"
+                        value={manualGroupDraft}
+                        onChange={(e) => setManualGroupDraft(e.target.value)}
+                        placeholder="Custom group (mixed sizes ok)"
+                        className="flex-1 min-w-0 px-1.5 py-0.5 text-[10px] font-mono bg-slate-50 border border-slate-300 rounded focus:outline-none focus:ring-1 focus:ring-blue-600"
+                      />
+                      <button
+                        type="submit"
+                        data-testid="manual-group-assign-btn"
+                        data-tooltip="Assign this opening to the typed group code even if its dimensions differ"
+                        className="px-2 py-0.5 text-[10px] font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded whitespace-nowrap cursor-pointer"
+                      >
+                        Assign
+                      </button>
+                      {selectedOpening.manualGroupCode && (
+                        <button
+                          type="button"
+                          data-testid="manual-group-clear-btn"
+                          onClick={() => {
+                            setManualGroupDraft('');
+                            onAssignManualGroupToOpenings([selectedOpening.id], '');
+                          }}
+                          data-tooltip="Clear manual group assignment and revert to automatic grouping by size"
+                          className="px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-red-600 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </form>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-md">
             {(['door', 'window'] as OpeningKind[]).map((kind) => (
@@ -2912,6 +3657,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         onGenerateFromWalls={onGenerateStructuralGridFromWalls}
         onAddLine={onAddGridLine}
         onRemoveLine={onRemoveGridLine}
+        onFlipAxis={onFlipGridAxis}
         onSetBaySpacing={onSetGridBaySpacing}
         onSetUniformSpacing={onSetGridUniformSpacing}
         onClearGrid={onClearStructuralGrid}
@@ -3079,6 +3825,19 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               type="checkbox"
               checked={layers.showGrid}
               onChange={(e) => onUpdateLayers({ showGrid: e.target.checked })}
+              className="accent-blue-600"
+            />
+          </label>
+
+          <label className="flex items-center justify-between text-xs text-slate-700 cursor-pointer">
+            <span>Opening group codes (D1, W1)</span>
+            <input
+              type="checkbox"
+              data-testid="toggle-opening-group-codes-checkbox"
+              checked={layers.showOpeningGroupCodes !== false}
+              onChange={(e) =>
+                onUpdateLayers({ showOpeningGroupCodes: e.target.checked })
+              }
               className="accent-blue-600"
             />
           </label>

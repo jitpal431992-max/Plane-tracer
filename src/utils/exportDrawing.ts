@@ -120,27 +120,33 @@ export function buildDrawingSvg(params: {
     );
     parts.push('<g id="structural-grid">');
     for (const col of sortedCols) {
-      const x = col.positionPx.toFixed(2);
+      const x = col.positionPx;
+      const xStr = x.toFixed(2);
+      const bw = Math.max(bubbleR * 2, col.label.length * 7.2 + 12);
+      const bh = bubbleR * 2;
       parts.push(
-        `<line x1="${x}" y1="${-(bubbleOffset - bubbleR)}" x2="${x}" y2="${height + extTail}" stroke="#64748B" stroke-width="1" stroke-dasharray="7 4 1.5 4" opacity="0.6" />`
+        `<line x1="${xStr}" y1="${-(bubbleOffset - bubbleR)}" x2="${xStr}" y2="${height + extTail}" stroke="#64748B" stroke-width="1" stroke-dasharray="7 4 1.5 4" opacity="0.6" />`
       );
       parts.push(
-        `<circle cx="${x}" cy="${-bubbleOffset}" r="${bubbleR}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4" />`
+        `<rect x="${(x - bw / 2).toFixed(2)}" y="${(-bubbleOffset - bubbleR).toFixed(2)}" width="${bw.toFixed(2)}" height="${bh}" rx="${bubbleR}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4" />`
       );
       parts.push(
-        `<text x="${x}" y="${-bubbleOffset + 4}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0F172A">${escapeXml(col.label)}</text>`
+        `<text x="${xStr}" y="${-bubbleOffset + 4}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0F172A">${escapeXml(col.label)}</text>`
       );
     }
     for (const row of sortedRows) {
-      const y = row.positionPx.toFixed(2);
+      const y = row.positionPx;
+      const yStr = y.toFixed(2);
+      const bw = Math.max(bubbleR * 2, row.label.length * 7.2 + 12);
+      const bh = bubbleR * 2;
       parts.push(
-        `<line x1="${-(bubbleOffset - bubbleR)}" y1="${y}" x2="${width + extTail}" y2="${y}" stroke="#64748B" stroke-width="1" stroke-dasharray="7 4 1.5 4" opacity="0.6" />`
+        `<line x1="${-(bubbleOffset - bubbleR)}" y1="${yStr}" x2="${width + extTail}" y2="${yStr}" stroke="#64748B" stroke-width="1" stroke-dasharray="7 4 1.5 4" opacity="0.6" />`
       );
       parts.push(
-        `<circle cx="${-bubbleOffset}" cy="${y}" r="${bubbleR}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4" />`
+        `<rect x="${(-bubbleOffset - bw / 2).toFixed(2)}" y="${(y - bubbleR).toFixed(2)}" width="${bw.toFixed(2)}" height="${bh}" rx="${bubbleR}" fill="#FFFFFF" stroke="#475569" stroke-width="1.4" />`
       );
       parts.push(
-        `<text x="${-bubbleOffset}" y="${row.positionPx + 4}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0F172A">${escapeXml(row.label)}</text>`
+        `<text x="${-bubbleOffset}" y="${y + 4}" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0F172A">${escapeXml(row.label)}</text>`
       );
     }
     parts.push('</g>');

@@ -1,13 +1,24 @@
 import React, { useState } from 'react';
-import { Anchor, GitCompareArrows, Grid3X3, Plus, RefreshCw, Trash2, Wand2 } from 'lucide-react';
+import {
+  Anchor,
+  ArrowLeftRight,
+  ArrowUpDown,
+  GitCompareArrows,
+  Grid3X3,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Wand2,
+} from 'lucide-react';
 import type {
   CalibrationState,
   LayerSettings,
   StructuralGrid,
   UnitType,
 } from '../types/floorplan';
-import { metersToUnit } from '../utils/geometry';
 import { sortAndOptionallyReindex } from '../utils/structuralGrid';
+
+import { formatUnitDecimal } from '../utils/wallOpsAndGroups';
 
 function unitToMeters(value: number, unit: UnitType): number {
   if (unit === 'cm') return value / 100;
@@ -17,10 +28,7 @@ function unitToMeters(value: number, unit: UnitType): number {
 }
 
 function formatUnitValue(meters: number, unit: UnitType): string {
-  const val = metersToUnit(meters, unit);
-  if (unit === 'mm') return String(Math.round(val));
-  if (unit === 'cm') return String(Math.round(val * 10) / 10);
-  return (Math.round(val * 100) / 100).toFixed(2);
+  return formatUnitDecimal(meters, unit);
 }
 
 interface StructuralGridPanelProps {
@@ -37,6 +45,7 @@ interface StructuralGridPanelProps {
   onGenerateFromWalls: () => void;
   onAddLine: (axis: 'vertical' | 'horizontal') => void;
   onRemoveLine: (axis: 'vertical' | 'horizontal', lineId: string) => void;
+  onFlipAxis: (axis: 'vertical' | 'horizontal') => void;
   onSetBaySpacing: (
     axis: 'vertical' | 'horizontal',
     bayIndex: number,
@@ -67,6 +76,7 @@ export const StructuralGridPanel: React.FC<StructuralGridPanelProps> = ({
   onGenerateFromWalls,
   onAddLine,
   onRemoveLine,
+  onFlipAxis,
   onSetBaySpacing,
   onSetUniformSpacing,
   onClearGrid,
@@ -86,6 +96,8 @@ export const StructuralGridPanel: React.FC<StructuralGridPanelProps> = ({
   const hasGrid = cols.length > 0 || rows.length > 0;
   const activeLines = activeAxisTab === 'vertical' ? cols : rows;
   const isVisible = layers.showStructuralGrid !== false && grid.enabled;
+  const isVerticalReversed = Boolean(grid.reverseVertical);
+  const isHorizontalReversed = Boolean(grid.reverseHorizontal);
 
   const parseDraftMeters = (): number => {
     const parsed = parseFloat(defaultSpacingDraft);
@@ -272,7 +284,7 @@ export const StructuralGridPanel: React.FC<StructuralGridPanelProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Top (1–{cols.length || 0})
+                Top ({cols.length > 0 ? `${cols[0].label}→${cols[cols.length - 1].label}` : '0'})
               </button>
               <button
                 type="button"
@@ -286,7 +298,7 @@ export const StructuralGridPanel: React.FC<StructuralGridPanelProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Side (A–{rows.length > 0 ? rows[rows.length - 1].label : 'A'})
+                Side ({rows.length > 0 ? `${rows[0].label}→${rows[rows.length - 1].label}` : '0'})
               </button>
             </div>
 
@@ -317,6 +329,41 @@ export const StructuralGridPanel: React.FC<StructuralGridPanelProps> = ({
             </div>
           </div>
 
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="grid-flip-vertical-btn"
+              aria-pressed={isVerticalReversed}
+              disabled={cols.length < 2}
+              onClick={() => onFlipAxis('vertical')}
+              data-tooltip="Flip column grid line numbering between left-to-right (1→N) and right-to-left (N→1)"
+              className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium border rounded transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                isVerticalReversed
+                  ? 'bg-blue-50 text-blue-700 border-blue-300 hover:bg-blue-100'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <ArrowLeftRight className="w-3 h-3 shrink-0" />
+              <span>Cols: {isVerticalReversed ? 'Right → Left' : 'Left → Right'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="grid-flip-horizontal-btn"
+              aria-pressed={isHorizontalReversed}
+              disabled={rows.length < 2}
+              onClick={() => onFlipAxis('horizontal')}
+              data-tooltip="Flip row grid line lettering between top-to-bottom (A→Z) and bottom-to-top (Z→A)"
+              className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 text-[10px] font-medium border rounded transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                isHorizontalReversed
+                  ? 'bg-blue-50 text-blue-700 border-blue-300 hover:bg-blue-100'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <ArrowUpDown className="w-3 h-3 shrink-0" />
+              <span>Rows: {isHorizontalReversed ? 'Down → Up' : 'Up → Down'}</span>
+            </button>
+          </div>
+
           <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded">
             {activeLines.map((line, idx) => {
               const nextLine = activeLines[idx + 1];
@@ -329,7 +376,7 @@ export const StructuralGridPanel: React.FC<StructuralGridPanelProps> = ({
                   className="px-2 py-1 flex items-center justify-between gap-2 text-[11px] bg-white hover:bg-slate-50"
                 >
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="w-5 h-5 rounded-full border border-slate-400 bg-white text-slate-900 font-mono font-semibold text-[10px] inline-flex items-center justify-center shrink-0">
+                    <span className="min-w-5 h-5 px-1 rounded-full border border-slate-400 bg-white text-slate-900 font-mono font-semibold text-[10px] inline-flex items-center justify-center shrink-0">
                       {line.label}
                     </span>
                     {nextLine && bayMeters !== null ? (

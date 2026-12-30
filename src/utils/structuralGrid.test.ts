@@ -7,6 +7,7 @@ import {
   computeGridAlignmentTransform,
   computeRoomGridAddress,
   enrichRoomScheduleWithCrossFloorLinks,
+  flipGridAxisOrder,
   generateGridFromOuterWalls,
   generateStructuralGrid,
   indexToGridLetter,
@@ -714,4 +715,134 @@ test('buildAdjacentFloorGhostLayers returns only immediate neighbors with room l
   // Top floor has no above neighbor
   assert.equal(buildAdjacentFloorGhostLayers(f3, stack, 'gf', 'above').length, 0);
 });
+
+test('generateStructuralGrid and addGridLine are uncapped past 16 columns and 26 rows (Z -> AA -> AB)', () => {
+  let seq = 0;
+  const makeId = (p: string) => `${p}-${++seq}`;
+  // 4000x3000 sheet at 50 px/m with 2m bays -> ~40 cols, ~30 rows
+  let grid = generateStructuralGrid(
+    [
+      makeWall('w1', 0, 0, 4000, 0, 'outer'),
+      makeWall('w2', 4000, 0, 4000, 3000, 'outer'),
+      makeWall('w3', 4000, 3000, 0, 3000, 'outer'),
+      makeWall('w4', 0, 3000, 0, 0, 'outer'),
+    ],
+    { width: 4200, height: 3200 },
+    50,
+    2,
+    makeId
+  );
+
+  assert.ok(grid.verticalLines.length > 20, `expected >20 cols, got ${grid.verticalLines.length}`);
+  assert.ok(grid.horizontalLines.length > 26, `expected >26 rows, got ${grid.horizontalLines.length}`);
+  assert.equal(grid.verticalLines[16].label, '17');
+  assert.equal(grid.horizontalLines[25].label, 'Z');
+  assert.equal(grid.horizontalLines[26].label, 'AA');
+  assert.equal(grid.horizontalLines[27].label, 'AB');
+
+  const colsBefore = grid.verticalLines.length;
+  const rowsBefore = grid.horizontalLines.length;
+  grid = addGridLine(grid, 'vertical', 50, { width: 4200, height: 3200 }, makeId);
+  grid = addGridLine(grid, 'horizontal', 50, { width: 4200, height: 3200 }, makeId);
+  assert.equal(grid.verticalLines.length, colsBefore + 1);
+  assert.equal(grid.horizontalLines.length, rowsBefore + 1);
+  assert.equal(grid.verticalLines[grid.verticalLines.length - 1].label, String(colsBefore + 1));
+  assert.equal(grid.horizontalLines[grid.horizontalLines.length - 1].label, indexToGridLetter(rowsBefore));
+});
+
+test('buildDrawingSvg renders dynamic capsule rect bubbles for multi-character grid labels', () => {
+  const grid = {
+    enabled: true,
+    defaultSpacingMeters: 3,
+    verticalLines: [
+      { id: 'c1', label: '1', positionPx: 100 },
+      { id: 'c17', label: '17', positionPx: 400 },
+    ],
+    horizontalLines: [
+      { id: 'r1', label: 'A', positionPx: 100 },
+      { id: 'r27', label: 'AA', positionPx: 300 },
+    ],
+  };
+
+  const svg = buildDrawingSvg({
+    width: 600,
+    height: 450,
+    walls: [makeWall('w1', 100, 100, 400, 100)],
+    labels: [],
+    calibration: DEFAULT_CALIBRATION,
+    layers: DEFAULT_LAYERS,
+    includeUnderlay: false,
+    structuralGrid: grid,
+    includeStructuralGrid: true,
+  });
+
+  assert.ok(svg.includes('<rect '));
+  assert.ok(svg.includes('rx="13"'));
+  assert.ok(svg.includes('>17</text>'));
+  assert.ok(svg.includes('>AA</text>'));
+});
+
+test('flipGridAxisOrder reverses L-R/R-L and T-B/B-T labels and stays consistent across add, remove, and room addressing', () => {
+  let seq = 0;
+  const makeId = (p: string) => `${p}-${++seq}`;
+  let grid = generateStructuralGrid(
+    [
+      makeWall('w1', 100, 100, 500, 100, 'outer'),
+      makeWall('w2', 500, 100, 500, 400, 'outer'),
+      makeWall('w3', 500, 400, 100, 400, 'outer'),
+      makeWall('w4', 100, 400, 100, 100, 'outer'),
+    ],
+    { width: 800, height: 600 },
+    100,
+    2,
+    makeId
+  );
+
+  // Baseline left-to-right (1, 2, 3) and top-to-bottom (A, B, C)
+  assert.deepEqual(grid.verticalLines.map((l) => l.label), ['1', '2', '3']);
+  assert.deepEqual(grid.horizontalLines.map((l) => l.label), ['A', 'B', 'C']);
+
+  // Flip columns right-to-left
+  grid = flipGridAxisOrder(grid, 'vertical');
+  assert.equal(grid.reverseVertical, true);
+  assert.deepEqual(grid.verticalLines.map((l) => l.label), ['3', '2', '1']);
+
+  // Adding a column keeps reversed ordering (4, 3, 2, 1)
+  grid = addGridLine(grid, 'vertical', 100, { width: 900, height: 600 }, makeId);
+  assert.deepEqual(grid.verticalLines.map((l) => l.label), ['4', '3', '2', '1']);
+
+  // Removing a column keeps reversed ordering (3, 2, 1)
+  grid = removeGridLine(grid, 'vertical', grid.verticalLines[1].id, true);
+  assert.deepEqual(grid.verticalLines.map((l) => l.label), ['3', '2', '1']);
+
+  // Flip rows bottom-to-top
+  grid = flipGridAxisOrder(grid, 'horizontal');
+  assert.equal(grid.reverseHorizontal, true);
+  assert.deepEqual(grid.horizontalLines.map((l) => l.label), ['C', 'B', 'A']);
+
+  // Room near bottom-right corner reads canonical 1–2 / A–B when both axes are flipped
+  const lastCol = grid.verticalLines[grid.verticalLines.length - 1].positionPx;
+  const prevCol = grid.verticalLines[grid.verticalLines.length - 2].positionPx;
+  const lastRow = grid.horizontalLines[grid.horizontalLines.length - 1].positionPx;
+  const prevRow = grid.horizontalLines[grid.horizontalLines.length - 2].positionPx;
+  const addr = computeRoomGridAddress(
+    [
+      { x: prevCol, y: prevRow },
+      { x: lastCol, y: prevRow },
+      { x: lastCol, y: lastRow },
+      { x: prevCol, y: lastRow },
+    ],
+    grid
+  );
+  assert.equal(addr.address, '1–2 / A–B');
+
+  // Flipping back restores normal order
+  grid = flipGridAxisOrder(grid, 'vertical');
+  grid = flipGridAxisOrder(grid, 'horizontal');
+  assert.equal(grid.reverseVertical, undefined);
+  assert.equal(grid.reverseHorizontal, undefined);
+  assert.deepEqual(grid.verticalLines.map((l) => l.label), ['1', '2', '3']);
+  assert.deepEqual(grid.horizontalLines.map((l) => l.label), ['A', 'B', 'C']);
+});
+
 

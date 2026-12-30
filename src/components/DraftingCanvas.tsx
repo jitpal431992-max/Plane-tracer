@@ -4,12 +4,16 @@ import type {
   AdjacentFloorGhostLayer,
   AreaMeasurement,
   CalibrationState,
+  CutLineMode,
+  CutWallFilter,
   DetectedRoom,
   DoorVariant,
   LayerSettings,
   ManualDimension,
   OpeningDefaults,
+  OpeningGroupSummary,
   OpeningKind,
+  OpeningPreset,
   PartitionHvacSpan,
   PlanLabel,
   Point,
@@ -19,6 +23,7 @@ import type {
   WallLineWeights,
   WallOpening,
   WallSegment,
+  WorkspaceClipboard,
 } from '../types/floorplan';
 import {
   clampPointInsidePolygon,
@@ -49,6 +54,12 @@ import {
   moveGridLine,
   sortAndOptionallyReindex,
 } from '../utils/structuralGrid';
+import {
+  buildOpeningDimensionChoices,
+  findCutCandidateWall,
+  formatUnitDecimal,
+  type OpeningDimensionChoice,
+} from '../utils/wallOpsAndGroups';
 
 interface DraftingCanvasProps {
   underlayImage: HTMLImageElement | null;
@@ -151,6 +162,26 @@ interface DraftingCanvasProps {
     refAnchor?: Point | null;
   } | null;
   adjacentFloorGhosts?: AdjacentFloorGhostLayer[];
+  cutLineMode: CutLineMode;
+  cutWallFilter: CutWallFilter;
+  onChangeCutLineMode: (mode: CutLineMode) => void;
+  onChangeCutWallFilter: (filter: CutWallFilter) => void;
+  onCutWallSplit: (wallId: string, tSplit: number) => void;
+  onCutWallGap: (wallId: string, tStart: number, tEnd: number) => void;
+  openingGroupCodeMap: Map<string, string>;
+  openingGroups: OpeningGroupSummary[];
+  openingPresets: OpeningPreset[];
+  onApplyDimensionChoiceToOpenings: (
+    openingIds: string[],
+    choice: OpeningDimensionChoice
+  ) => void;
+  clipboard: WorkspaceClipboard | null;
+  pasteActive: boolean;
+  onStartPaste: () => void;
+  onCancelPaste: () => void;
+  onClearClipboard: () => void;
+  onPasteOpeningAt: (wallId: string, t: number) => void;
+  onPasteWallsAt: (targetCenter: Point) => void;
   fitNonce: number;
 }
 
@@ -217,6 +248,23 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   onQuickGenerateStructuralGrid,
   referenceOverlay,
   adjacentFloorGhosts,
+  cutLineMode,
+  cutWallFilter,
+  onChangeCutLineMode,
+  onChangeCutWallFilter,
+  onCutWallSplit,
+  onCutWallGap,
+  openingGroupCodeMap,
+  openingGroups,
+  openingPresets,
+  onApplyDimensionChoiceToOpenings,
+  clipboard,
+  pasteActive,
+  onStartPaste,
+  onCancelPaste,
+  onClearClipboard,
+  onPasteOpeningAt,
+  onPasteWallsAt,
   fitNonce,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -287,6 +335,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     axis: 'vertical' | 'horizontal';
     lineId: string;
   } | null>(null);
+  const [cutGapAnchor, setCutGapAnchor] = useState<{
+    wallId: string;
+    t: number;
+    point: Point;
+  } | null>(null);
   const [hoveredGridLine, setHoveredGridLine] = useState<{
     axis: 'vertical' | 'horizontal';
     lineId: string;
@@ -326,6 +379,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
   // Reset in-progress drawing/calibration when switching tools
   useEffect(() => {
     setDrawStart(null);
+    setCutGapAnchor(null);
     setDimStart(null);
     dimDownPointRef.current = null;
     setAreaPoints([]);
@@ -405,6 +459,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         setSpacePressed(true);
       } else if (e.key === 'Escape') {
         setDrawStart(null);
+        setCutGapAnchor(null);
         setDimStart(null);
         dimDownPointRef.current = null;
         setAreaPoints([]);
@@ -836,18 +891,21 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Top callout bubble
+        // Top callout bubble (widens automatically for 2+ char labels like 17, 102)
         const by = -bubbleOffset;
+        const labelFont = `600 ${Math.max(8, 10.5) / zoom}px "JetBrains Mono", monospace`;
+        ctx.font = labelFont;
+        const bw = Math.max(bubbleR * 2, ctx.measureText(col.label).width + 10 / zoom);
+        const bh = bubbleR * 2;
         ctx.fillStyle = isActive ? '#2563EB' : '#FFFFFF';
         ctx.strokeStyle = isActive ? '#1D4ED8' : '#475569';
         ctx.lineWidth = 1.4 / zoom;
         ctx.beginPath();
-        ctx.arc(col.positionPx, by, bubbleR, 0, Math.PI * 2);
+        ctx.roundRect(col.positionPx - bw / 2, by - bh / 2, bw, bh, bubbleR);
         ctx.fill();
         ctx.stroke();
 
         ctx.fillStyle = isActive ? '#FFFFFF' : '#0F172A';
-        ctx.font = `600 ${Math.max(8, 10.5) / zoom}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(col.label, col.positionPx, by + 0.5 / zoom);
@@ -898,18 +956,21 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Left callout bubble
+        // Left callout bubble (widens automatically for AA, AB, etc.)
         const bx = -bubbleOffset;
+        const labelFont = `600 ${Math.max(8, 10.5) / zoom}px "JetBrains Mono", monospace`;
+        ctx.font = labelFont;
+        const bw = Math.max(bubbleR * 2, ctx.measureText(row.label).width + 10 / zoom);
+        const bh = bubbleR * 2;
         ctx.fillStyle = isActive ? '#2563EB' : '#FFFFFF';
         ctx.strokeStyle = isActive ? '#1D4ED8' : '#475569';
         ctx.lineWidth = 1.4 / zoom;
         ctx.beginPath();
-        ctx.arc(bx, row.positionPx, bubbleR, 0, Math.PI * 2);
+        ctx.roundRect(bx - bw / 2, row.positionPx - bh / 2, bw, bh, bubbleR);
         ctx.fill();
         ctx.stroke();
 
         ctx.fillStyle = isActive ? '#FFFFFF' : '#0F172A';
-        ctx.font = `600 ${Math.max(8, 10.5) / zoom}px "JetBrains Mono", monospace`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(row.label, bx, row.positionPx + 0.5 / zoom);
@@ -1232,7 +1293,8 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         | 'doorVariant'
         | 'hingeEnd'
         | 'rotationDeg'
-      >,
+      > &
+        Partial<Pick<WallOpening, 'id' | 'heightMeters' | 'sillHeightMeters'>>,
       isSelected: boolean,
       isPreview = false
     ) => {
@@ -1348,7 +1410,11 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           const tagOffset = wallPx * 0.5 + 10 / zoom;
           const bx = geom.center.x + outN.x * tagOffset;
           const by = geom.center.y + outN.y * tagOffset;
-          const badge = `W·${dir}`;
+          const groupCode =
+            layers.showOpeningGroupCodes !== false && op.id
+              ? openingGroupCodeMap.get(op.id)
+              : undefined;
+          const badge = groupCode ? `${groupCode}·${dir}` : `W·${dir}`;
           ctx.font = `700 ${9.5 / zoom}px "JetBrains Mono", monospace`;
           const bw = ctx.measureText(badge).width + 8 / zoom;
           const bh = 13 / zoom;
@@ -1366,6 +1432,37 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         }
       }
 
+      // Door group code tag when enabled
+      if (
+        !isPreview &&
+        op.kind === 'door' &&
+        layers.showOpeningGroupCodes !== false &&
+        op.id
+      ) {
+        const groupCode = openingGroupCodeMap.get(op.id);
+        if (groupCode) {
+          const perpOffset = (wallPx * 0.5 + 11 / zoom) * (-(op.swingSide || 1));
+          const bx = geom.center.x - geom.uy * perpOffset;
+          const by = geom.center.y + geom.ux * perpOffset;
+          ctx.font = `700 ${9 / zoom}px "JetBrains Mono", monospace`;
+          const bw = ctx.measureText(groupCode).width + 7 / zoom;
+          const bh = 12.5 / zoom;
+          ctx.fillStyle = isSelected
+            ? 'rgba(219, 234, 254, 0.96)'
+            : 'rgba(248, 250, 252, 0.95)';
+          ctx.strokeStyle = isSelected ? '#2563EB' : '#475569';
+          ctx.lineWidth = 0.9 / zoom;
+          ctx.beginPath();
+          ctx.roundRect(bx - bw / 2, by - bh / 2, bw, bh, 2.5 / zoom);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isSelected ? '#1D4ED8' : '#0F172A';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(groupCode, bx, by + 0.5 / zoom);
+        }
+      }
+
       ctx.restore();
     };
 
@@ -1378,7 +1475,7 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     }
 
     // Live Door / Window placement preview on hover
-    if ((activeTool === 'door' || activeTool === 'window') && cursorWorld) {
+    if (!pasteActive && (activeTool === 'door' || activeTool === 'window') && cursorWorld) {
       const defWidth =
         activeTool === 'door'
           ? openingDefaults.doorWidthMeters
@@ -1404,6 +1501,205 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           true
         );
       }
+    }
+
+    // Live Paste Ghost Preview (Opening template or Wall section with hosted openings)
+    if (pasteActive && clipboard && cursorWorld) {
+      ctx.save();
+      if (clipboard.type === 'opening') {
+        const placement = findWallForOpeningPlacement(
+          cursorWorld,
+          walls,
+          clipboard.widthMeters,
+          calibration.pxPerMeter,
+          36 / zoom
+        );
+        if (placement) {
+          drawOpening(
+            {
+              wallId: placement.wall.id,
+              t: placement.t,
+              kind: clipboard.kind,
+              widthMeters: clipboard.widthMeters,
+              heightMeters: clipboard.heightMeters,
+              sillHeightMeters: clipboard.sillHeightMeters,
+              swingSide: clipboard.swingSide,
+              doorVariant: clipboard.doorVariant,
+              hingeEnd: clipboard.hingeEnd,
+              rotationDeg: clipboard.rotationDeg,
+            },
+            true,
+            true
+          );
+          ctx.font = `600 ${10 / zoom}px "JetBrains Mono", monospace`;
+          ctx.fillStyle = '#1D4ED8';
+          ctx.textAlign = 'center';
+          ctx.fillText(
+            `Paste ${clipboard.groupCode} (${formatDimension(
+              clipboard.widthMeters * calibration.pxPerMeter,
+              calibration.pxPerMeter,
+              calibration.unit
+            )})`,
+            placement.point.x,
+            placement.point.y - 18 / zoom
+          );
+        }
+      } else if (clipboard.type === 'walls') {
+        const target = snapState?.point ?? cursorWorld;
+        ctx.strokeStyle = 'rgba(37, 99, 235, 0.85)';
+        ctx.fillStyle = 'rgba(37, 99, 235, 0.14)';
+        ctx.setLineDash([7 / zoom, 4 / zoom]);
+        ctx.lineCap = 'round';
+        for (const w of clipboard.walls) {
+          const s = { x: target.x + w.dxStart, y: target.y + w.dyStart };
+          const e = { x: target.x + w.dxEnd, y: target.y + w.dyEnd };
+          ctx.lineWidth = Math.max(2 / zoom, (w.kind === 'outer' ? 8 : 4) / Math.max(0.7, zoom));
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(e.x, e.y);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        // Hosted opening markers inside ghost wall section
+        for (const ho of clipboard.openings) {
+          const w = clipboard.walls[ho.wallIndex];
+          if (!w) continue;
+          const x = target.x + w.dxStart + (w.dxEnd - w.dxStart) * ho.t;
+          const y = target.y + w.dyStart + (w.dyEnd - w.dyStart) * ho.t;
+          ctx.fillStyle = ho.kind === 'door' ? '#2563EB' : '#0284C7';
+          ctx.beginPath();
+          ctx.arc(x, y, 4.5 / zoom, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Live Cut Line preview (Split at Point or Cut Gap)
+    if (!pasteActive && activeTool === 'cut-line' && cursorWorld) {
+      const candidate = findCutCandidateWall(
+        cursorWorld,
+        walls,
+        cutWallFilter,
+        28 / zoom
+      );
+      ctx.save();
+      if (cutLineMode === 'split' && candidate) {
+        const w = candidate.wall;
+        const dx = w.end.x - w.start.x;
+        const dy = w.end.y - w.start.y;
+        const lenPx = Math.max(1, Math.hypot(dx, dy));
+        const nx = -dy / lenPx;
+        const ny = dx / lenPx;
+        const tick = 16 / zoom;
+
+        ctx.strokeStyle = '#DC2626';
+        ctx.lineWidth = 2.2 / zoom;
+        ctx.beginPath();
+        ctx.moveTo(candidate.point.x - nx * tick, candidate.point.y - ny * tick);
+        ctx.lineTo(candidate.point.x + nx * tick, candidate.point.y + ny * tick);
+        ctx.stroke();
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.beginPath();
+        ctx.arc(candidate.point.x, candidate.point.y, 4.5 / zoom, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        const lenAPx = lenPx * candidate.t;
+        const lenBPx = lenPx * (1 - candidate.t);
+        const labelText = `Split ${w.kind === 'outer' ? 'Outer' : 'Inner'} · ${formatDimension(
+          lenAPx,
+          calibration.pxPerMeter,
+          calibration.unit
+        )} | ${formatDimension(lenBPx, calibration.pxPerMeter, calibration.unit)}`;
+        ctx.font = `600 ${10 / zoom}px "JetBrains Mono", monospace`;
+        const bw = ctx.measureText(labelText).width + 10 / zoom;
+        const bh = 16 / zoom;
+        const lx = candidate.point.x + nx * (tick + 12 / zoom);
+        const ly = candidate.point.y + ny * (tick + 12 / zoom);
+        ctx.fillStyle = 'rgba(254, 242, 242, 0.96)';
+        ctx.strokeStyle = '#DC2626';
+        ctx.lineWidth = 1 / zoom;
+        ctx.beginPath();
+        ctx.roundRect(lx - bw / 2, ly - bh / 2, bw, bh, 3 / zoom);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#991B1B';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(labelText, lx, ly + 0.5 / zoom);
+      } else if (cutLineMode === 'gap') {
+        if (cutGapAnchor) {
+          const anchorWall = walls.find((w) => w.id === cutGapAnchor.wallId);
+          if (anchorWall) {
+            const dx = anchorWall.end.x - anchorWall.start.x;
+            const dy = anchorWall.end.y - anchorWall.start.y;
+            const lenPx = Math.max(1, Math.hypot(dx, dy));
+            const nx = -dy / lenPx;
+            const ny = dx / lenPx;
+            const projT = Math.max(
+              0,
+              Math.min(
+                1,
+                ((cursorWorld.x - anchorWall.start.x) * dx +
+                  (cursorWorld.y - anchorWall.start.y) * dy) /
+                  (lenPx * lenPx)
+              )
+            );
+            const t1 = Math.min(cutGapAnchor.t, projT);
+            const t2 = Math.max(cutGapAnchor.t, projT);
+            const p1 = { x: anchorWall.start.x + dx * t1, y: anchorWall.start.y + dy * t1 };
+            const p2 = { x: anchorWall.start.x + dx * t2, y: anchorWall.start.y + dy * t2 };
+
+            // Shaded red removal span
+            const halfBand = Math.max(8 / zoom, anchorWall.thicknessMeters * calibration.pxPerMeter * 0.65);
+            ctx.fillStyle = 'rgba(220, 38, 38, 0.25)';
+            ctx.strokeStyle = '#DC2626';
+            ctx.lineWidth = 2 / zoom;
+            ctx.beginPath();
+            ctx.moveTo(p1.x + nx * halfBand, p1.y + ny * halfBand);
+            ctx.lineTo(p2.x + nx * halfBand, p2.y + ny * halfBand);
+            ctx.lineTo(p2.x - nx * halfBand, p2.y - ny * halfBand);
+            ctx.lineTo(p1.x - nx * halfBand, p1.y - ny * halfBand);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+
+            const gapPx = (t2 - t1) * lenPx;
+            const mx = (p1.x + p2.x) / 2 + nx * (halfBand + 14 / zoom);
+            const my = (p1.y + p2.y) / 2 + ny * (halfBand + 14 / zoom);
+            const labelText = `Cut Gap · ${formatDimension(
+              gapPx,
+              calibration.pxPerMeter,
+              calibration.unit
+            )}`;
+            ctx.font = `600 ${10 / zoom}px "JetBrains Mono", monospace`;
+            const bw = ctx.measureText(labelText).width + 10 / zoom;
+            const bh = 16 / zoom;
+            ctx.fillStyle = 'rgba(254, 242, 242, 0.96)';
+            ctx.strokeStyle = '#DC2626';
+            ctx.lineWidth = 1 / zoom;
+            ctx.beginPath();
+            ctx.roundRect(mx - bw / 2, my - bh / 2, bw, bh, 3 / zoom);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#991B1B';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(labelText, mx, my + 0.5 / zoom);
+          }
+        } else if (candidate) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.strokeStyle = '#DC2626';
+          ctx.lineWidth = 2 / zoom;
+          ctx.beginPath();
+          ctx.arc(candidate.point.x, candidate.point.y, 5 / zoom, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
 
     // Draw automatic dimension callout labels & outer wall compass directions
@@ -2235,6 +2531,12 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
     hoveredGridLine,
     referenceOverlay,
     adjacentFloorGhosts,
+    cutLineMode,
+    cutWallFilter,
+    cutGapAnchor,
+    openingGroupCodeMap,
+    clipboard,
+    pasteActive,
   ]);
 
   const hitTestGridBubble = (
@@ -2401,7 +2703,9 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       setDimStart(null);
       dimDownPointRef.current = null;
       setAreaPoints([]);
+      setCutGapAnchor(null);
       onSetActiveWallPoint(null);
+      if (pasteActive) onCancelPaste();
       return;
     }
 
@@ -2514,6 +2818,76 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
         screenPos: { x: sx, y: sy },
         initialText: '',
       });
+      return;
+    }
+
+    if (pasteActive && clipboard) {
+      if (clipboard.type === 'opening') {
+        const placement = findWallForOpeningPlacement(
+          rawWorld,
+          walls,
+          clipboard.widthMeters,
+          calibration.pxPerMeter,
+          36 / zoom
+        );
+        if (placement) {
+          onPasteOpeningAt(placement.wall.id, placement.t);
+        }
+      } else {
+        const snapped = computeSnappedWorld(rawWorld, null, null, e.ctrlKey);
+        onPasteWallsAt(snapped.point);
+      }
+      return;
+    }
+
+    if (activeTool === 'cut-line') {
+      if (cutLineMode === 'split') {
+        const candidate = findCutCandidateWall(
+          rawWorld,
+          walls,
+          cutWallFilter,
+          28 / zoom
+        );
+        if (candidate) {
+          onCutWallSplit(candidate.wall.id, candidate.t);
+        }
+      } else {
+        if (!cutGapAnchor) {
+          const candidate = findCutCandidateWall(
+            rawWorld,
+            walls,
+            cutWallFilter,
+            28 / zoom
+          );
+          if (candidate) {
+            setCutGapAnchor({
+              wallId: candidate.wall.id,
+              t: candidate.t,
+              point: candidate.point,
+            });
+          }
+        } else {
+          const anchorWall = walls.find((w) => w.id === cutGapAnchor.wallId);
+          if (anchorWall) {
+            const dx = anchorWall.end.x - anchorWall.start.x;
+            const dy = anchorWall.end.y - anchorWall.start.y;
+            const lenSq = Math.max(1, dx * dx + dy * dy);
+            const projT = Math.max(
+              0,
+              Math.min(
+                1,
+                ((rawWorld.x - anchorWall.start.x) * dx +
+                  (rawWorld.y - anchorWall.start.y) * dy) /
+                  lenSq
+              )
+            );
+            if (Math.abs(projT - cutGapAnchor.t) * Math.sqrt(lenSq) >= 6) {
+              onCutWallGap(anchorWall.id, cutGapAnchor.t, projT);
+            }
+          }
+          setCutGapAnchor(null);
+        }
+      }
       return;
     }
 
@@ -3429,8 +3803,20 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
       : 'cursor-crosshair';
 
   const statusText =
-    activeWallPoint
+    pasteActive && clipboard
+      ? clipboard.type === 'opening'
+        ? `Paste ${clipboard.groupCode} (${formatUnitDecimal(clipboard.widthMeters, calibration.unit)} ${calibration.unit}) · Click any wall to place · Esc to exit`
+        : `Paste ${clipboard.walls.length} wall${clipboard.walls.length === 1 ? '' : 's'}${
+            clipboard.openings.length > 0 ? ` & ${clipboard.openings.length} opening${clipboard.openings.length === 1 ? '' : 's'}` : ''
+          } · Click canvas to place · Esc to exit`
+      : activeWallPoint
       ? `Wall Point armed (${activeWallPoint.endpoint}) · Ctrl+Click destination to position · Esc to cancel`
+      : activeTool === 'cut-line'
+      ? cutLineMode === 'split'
+        ? 'Hover an outer or inner wall and click to split it into two connected segments'
+        : cutGapAnchor
+        ? 'Click second point along the wall to cut out the shaded gap · Esc to cancel'
+        : 'Click first point on an outer or inner wall to start cutting a gap'
       : activeTool === 'multi-select'
       ? 'Shift+Click or drag box to select multiple walls & openings · Drag group to move · Delete to remove'
       : activeTool === 'outer-wall'
@@ -3633,6 +4019,206 @@ export const DraftingCanvas: React.FC<DraftingCanvasProps> = ({
           Axes 1/A
         </button>
       </div>
+
+      {/* Cut Line Mode & Wall Filter Strip */}
+      {activeTool === 'cut-line' && (
+        <div
+          role="toolbar"
+          aria-label="Cut line options"
+          data-testid="cut-line-toolbar"
+          className="absolute top-14 left-3 z-20 flex items-center gap-1.5 bg-white/95 border border-red-200 rounded-md px-2 py-1 shadow-xs"
+        >
+          <span className="text-[11px] font-semibold text-red-700 whitespace-nowrap">
+            Cut Mode
+          </span>
+          <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded">
+            <button
+              type="button"
+              data-testid="cut-mode-split-btn"
+              aria-pressed={cutLineMode === 'split'}
+              onClick={() => {
+                onChangeCutLineMode('split');
+                setCutGapAnchor(null);
+              }}
+              data-tooltip="Split a wall cleanly into two connected segments at the clicked point"
+              className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap cursor-pointer ${
+                cutLineMode === 'split'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Split at Point
+            </button>
+            <button
+              type="button"
+              data-testid="cut-mode-gap-btn"
+              aria-pressed={cutLineMode === 'gap'}
+              onClick={() => {
+                onChangeCutLineMode('gap');
+                setCutGapAnchor(null);
+              }}
+              data-tooltip="Cut and remove a gap between two clicked points along a wall"
+              className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap cursor-pointer ${
+                cutLineMode === 'gap'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Cut Gap
+            </button>
+          </div>
+
+          <span className="h-4 w-px bg-slate-200 mx-0.5 shrink-0" />
+
+          <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded">
+            {(['all', 'outer', 'inner'] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                data-testid={`cut-filter-${f}-btn`}
+                aria-pressed={cutWallFilter === f}
+                onClick={() => {
+                  onChangeCutWallFilter(f);
+                  setCutGapAnchor(null);
+                }}
+                data-tooltip={
+                  f === 'all'
+                    ? 'Allow cutting both outer and inner walls'
+                    : f === 'outer'
+                    ? 'Restrict cutting to outer structural walls only'
+                    : 'Restrict cutting to inner partition walls only'
+                }
+                className={`px-2 py-0.5 text-[11px] font-medium rounded whitespace-nowrap cursor-pointer capitalize ${
+                  cutWallFilter === f
+                    ? 'bg-white text-slate-900 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {f}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Workspace Clipboard Quick Bar (survives floor switching) */}
+      {clipboard && (
+        <div
+          data-testid="workspace-clipboard-bar"
+          className="absolute top-3 right-3 z-20 flex items-center gap-1.5 bg-white/95 border border-blue-200 rounded-md px-2.5 py-1 shadow-xs text-xs"
+        >
+          <span className="font-mono text-[11px] text-slate-700 whitespace-nowrap">
+            {clipboard.type === 'opening'
+              ? `Copied ${clipboard.groupCode} (${formatUnitDecimal(clipboard.widthMeters, calibration.unit)}${calibration.unit})`
+              : `Copied ${clipboard.walls.length}w${
+                  clipboard.openings.length > 0 ? ` · ${clipboard.openings.length} op` : ''
+                } (${clipboard.sourceFloorName})`}
+          </span>
+          {pasteActive ? (
+            <button
+              type="button"
+              data-testid="clipboard-cancel-paste-btn"
+              onClick={onCancelPaste}
+              data-tooltip="Exit paste preview mode (Esc)"
+              className="px-2 py-0.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer whitespace-nowrap"
+            >
+              Done
+            </button>
+          ) : (
+            <button
+              type="button"
+              data-testid="clipboard-paste-btn"
+              onClick={onStartPaste}
+              data-tooltip="Place the copied item onto the active floor (Ctrl+V)"
+              className="px-2 py-0.5 text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-700 rounded cursor-pointer whitespace-nowrap"
+            >
+              Paste
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="clipboard-clear-btn"
+            onClick={onClearClipboard}
+            data-tooltip="Clear the workspace clipboard"
+            className="px-1.5 py-0.5 text-[11px] text-slate-500 hover:text-red-600 rounded cursor-pointer"
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
+      {/* Floating Quick Picker: Set Placed Window/Door Dimensions Directly from Group or Preset */}
+      {(() => {
+        if (pasteActive || selectedWallIds.length > 0 || selectedOpeningIds.length === 0) {
+          return null;
+        }
+        const primaryOp = openings.find((o) => o.id === selectedOpeningIds[0]);
+        if (!primaryOp) return null;
+        const hostWall = walls.find((w) => w.id === primaryOp.wallId);
+        if (!hostWall) return null;
+        const choices = buildOpeningDimensionChoices(
+          primaryOp.kind,
+          openingGroups,
+          openingPresets,
+          calibration.unit
+        );
+        if (choices.length === 0) return null;
+
+        const opWorld: Point = {
+          x: hostWall.start.x + (hostWall.end.x - hostWall.start.x) * primaryOp.t,
+          y: hostWall.start.y + (hostWall.end.y - hostWall.start.y) * primaryOp.t,
+        };
+        const screenPt = worldToScreen(opWorld);
+        const containerW = viewportSize.width || containerRef.current?.clientWidth || 720;
+        const containerH = viewportSize.height || containerRef.current?.clientHeight || 520;
+        const barW = 248;
+        const leftPx = Math.min(Math.max(12, screenPt.x - barW / 2), Math.max(12, containerW - barW - 12));
+        const topPx =
+          screenPt.y > 110
+            ? Math.max(56, screenPt.y - 54)
+            : Math.min(Math.max(56, screenPt.y + 28), Math.max(56, containerH - 90));
+        const activeCode = openingGroupCodeMap.get(primaryOp.id) ?? (primaryOp.kind === 'door' ? 'D' : 'W');
+        const activeSizeText = `${formatUnitDecimal(primaryOp.widthMeters, calibration.unit)}×${formatUnitDecimal(
+          primaryOp.heightMeters ?? (primaryOp.kind === 'door' ? 2.1 : 1.2),
+          calibration.unit
+        )} ${calibration.unit}`;
+
+        return (
+          <div
+            data-testid="canvas-opening-group-picker"
+            onMouseDown={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            style={{ left: `${leftPx}px`, top: `${topPx}px`, maxWidth: `${barW}px` }}
+            className="absolute z-20 flex items-center gap-1.5 bg-white/95 border border-blue-200 rounded-md px-2 py-1 shadow-md"
+          >
+            <span className="text-[11px] font-mono font-semibold text-blue-700 whitespace-nowrap shrink-0">
+              {activeCode}
+            </span>
+            <select
+              aria-label={`Set ${primaryOp.kind} dimensions from group or preset`}
+              data-testid="canvas-opening-group-size-select"
+              value=""
+              onChange={(e) => {
+                const chosen = choices.find((c) => c.key === e.target.value);
+                if (chosen) {
+                  onApplyDimensionChoiceToOpenings(selectedOpeningIds, chosen);
+                }
+              }}
+              className="min-w-0 flex-1 px-1.5 py-0.5 text-[11px] font-mono bg-slate-50 border border-slate-300 rounded text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600 cursor-pointer"
+            >
+              <option value="">
+                Set size ({activeSizeText})...
+              </option>
+              {choices.map((c) => (
+                <option key={c.key} value={c.key}>
+                  {c.label}
+                  {c.source === 'preset' ? ' ★' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        );
+      })()}
 
       {/* Contextual drafting hint bar */}
       <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex items-center justify-between gap-4">
